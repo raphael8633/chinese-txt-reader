@@ -86,10 +86,10 @@ READER_ALLOWED_HOSTS=reader.example.com npm -w frontend run preview
 
 ### 4. 反向代理與登入
 
-後端信任反向代理傳入的 `Remote-User`（或 `X-Forwarded-User`）header，所以：
+後端只信任反向代理傳入的 `Remote-User` header，所以：
 
 - 只讓反向代理對外，後端與前端都綁 `127.0.0.1`。
-- 代理先驗證身分，再自己設定 `Remote-User`，並移除使用者自帶的同名 header。
+- 代理先驗證身分，再自己設定 `Remote-User`，覆寫使用者自帶的同名 header。
 
 Caddy 加 Basic Auth 的最小設定：
 
@@ -99,7 +99,6 @@ reader.example.com {
 	basic_auth {
 		alice <caddy hash-password 產生的雜湊>
 	}
-	request_header -X-Forwarded-User
 	reverse_proxy 127.0.0.1:5174 {
 		header_up Remote-User {http.auth.user.id}
 	}

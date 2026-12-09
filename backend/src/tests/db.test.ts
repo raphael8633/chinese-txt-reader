@@ -150,6 +150,8 @@ describe('SQLite initialization', () => {
       'PRAGMA index_list(web_source_chapter_cache)',
     ).all() as Array<{ name: string }>
     expect(indexes.map((index) => index.name)).toContain('idx_web_source_chapter_cache_book')
+    // Cross-book reuse looks chapters up by URL alone.
+    expect(indexes.map((index) => index.name)).toContain('idx_web_source_chapter_cache_source_url')
 
     db.close()
   })
@@ -186,6 +188,27 @@ describe('SQLite initialization', () => {
       .toEqual({ status: 'active', status_reason: '' })
     db.prepare(`DELETE FROM books WHERE id = 'b'`).run()
     expect(db.prepare('SELECT COUNT(*) AS n FROM web_book_supplements').get()).toEqual({ n: 0 })
+    db.close()
+  })
+
+  it('allows one supplement row per book and chapter URL', () => {
+    const db = initDb(':memory:')
+    const book = db.prepare(
+      `INSERT INTO books (id, user_id, title, original_filename, file_size, char_count, source_type, created_at, updated_at)
+       VALUES (?, 'u', 't', 'web:x', 0, 0, 'web', 'now', 'now')`,
+    )
+    book.run('b1')
+    book.run('b2')
+    const supplement = db.prepare(
+      `INSERT INTO web_book_supplements (
+         id, book_id, user_id, batch_id, seq, donor_book_id, donor_provider_id, url, chapter_key, title,
+         anchor_after_key, anchor_after_title, anchor_before_key, anchor_before_title, created_at
+       ) VALUES (?, ?, 'u', ?, 0, 'd', 'cz', 'https://cz.test/1', 'cz:1', '第1章', 'a', 'A', 'b', 'B', 'now')`,
+    )
+    supplement.run('s1', 'b1', 'batch-1')
+    expect(() => supplement.run('s2', 'b1', 'batch-2')).toThrow(/UNIQUE constraint failed: web_book_supplements\.book_id, web_book_supplements\.url/)
+    supplement.run('s3', 'b2', 'batch-3')
+    expect(db.prepare('SELECT id FROM web_book_supplements ORDER BY id').all()).toEqual([{ id: 's1' }, { id: 's3' }])
     db.close()
   })
 

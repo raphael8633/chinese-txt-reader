@@ -1,3 +1,5 @@
+import { AuthExpiredError, SharedProgressStaleError, SourceBusyError, SupplementPreviewStaleError } from './errors.js'
+
 export interface WarningDetail {
   summary: string
   messages: string[]
@@ -48,17 +50,6 @@ function apiPath(path: string): string {
   return `${apiBase}${path.startsWith('/') ? path : `/${path}`}`
 }
 
-export class AuthExpiredError extends Error {
-  constructor() {
-    super('Session 已過期')
-    this.name = 'AuthExpiredError'
-  }
-}
-
-export function isAuthExpiredError(error: unknown): error is AuthExpiredError {
-  return error instanceof AuthExpiredError
-}
-
 export function loginToReader(): void {
   const readerUrl = new URL(appBase, window.location.origin)
   const loginUrl = new URL('/auth/', window.location.origin)
@@ -75,10 +66,31 @@ export function checkAuthRedirect(res: Response): void {
   }
 }
 
-export async function listBooks(options: { signal?: AbortSignal } = {}): Promise<Book[]> {
-  const res = await fetch(apiPath('/books'), { signal: options.signal })
+/** Maps a non-ok response to the error to throw; null hands the response back to the caller. */
+type ErrorMapper = (res: Response) => Error | null | Promise<Error | null>
+
+async function textError(res: Response): Promise<Error> {
+  return new Error(await res.text())
+}
+
+/** The one fetch call: auth redirect → AuthExpiredError, non-ok → onError (default: body text). */
+async function request(path: string, init?: RequestInit, onError: ErrorMapper = textError): Promise<Response> {
+  // A GET without options keeps the one-argument fetch(url) call.
+  const args: Parameters<typeof fetch> = init === undefined ? [apiPath(path)] : [apiPath(path), init]
+  const res = await fetch(...args)
   checkAuthRedirect(res)
-  if (!res.ok) throw new Error(await res.text())
+  if (!res.ok) {
+    const error = await onError(res)
+    if (error) throw error
+  }
+  return res
+}
+
+const webSourceError = (fallback: string) => async (res: Response) =>
+  new Error(await readWebSourceErrorReason(res, fallback))
+
+export async function listBooks(options: { signal?: AbortSignal } = {}): Promise<Book[]> {
+  const res = await request('/books', { signal: options.signal })
   return res.json()
 }
 
@@ -86,9 +98,7 @@ export async function uploadBook(file: File, title?: string): Promise<Book> {
   const form = new FormData()
   form.append('file', file)
   if (title) form.append('title', title)
-  const res = await fetch(apiPath('/books'), { method: 'POST', body: form })
-  checkAuthRedirect(res)
-  if (!res.ok) throw new Error(await res.text())
+  const res = await request('/books', { method: 'POST', body: form })
   return res.json()
 }
 
@@ -126,9 +136,7 @@ export interface WebSourceProvider {
 }
 
 export async function listWebSourceProviders(): Promise<WebSourceProvider[]> {
-  const res = await fetch(apiPath('/web-sources/providers'))
-  checkAuthRedirect(res)
-  if (!res.ok) throw new Error(await res.text())
+  const res = await request('/web-sources/providers')
   return res.json()
 }
 
@@ -152,28 +160,27 @@ export interface WebSourcePreview {
 }
 
 export async function previewWebSource(url: string): Promise<WebSourcePreview> {
-  const res = await fetch(apiPath('/web-sources/preview'), {
+  const res = await request('/web-sources/preview', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ url }),
-  })
-  checkAuthRedirect(res)
-  if (res.status === 400) throw new Error(await readWebSourceErrorReason(res, '不支援或無法解析此線上書源'))
-  // 422/429 carry a zh-Hant budget message; anything else falls back to local wording.
-  if (!res.ok) throw new Error(await readWebSourceErrorReason(res, '無法預覽此線上書源'))
+  }, (res) => res.status === 400
+    ? webSourceError('不支援或無法解析此線上書源')(res)
+    // 422/429 carry a zh-Hant budget message; anything else falls back to local wording.
+    : webSourceError('無法預覽此線上書源')(res))
   return res.json()
 }
 
 export async function createWebSource(url: string, previewToken?: string): Promise<Book> {
-  const res = await fetch(apiPath('/web-sources'), {
+  const res = await request('/web-sources', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(previewToken ? { url, previewToken } : { url }),
+  }, (res) => {
+    if (res.status === 400) return webSourceError('不支援或無法解析此線上書源')(res)
+    if (res.status === 428) return new Error('此書源需要先預覽再加入')
+    return webSourceError('無法加入此線上書源')(res)
   })
-  checkAuthRedirect(res)
-  if (res.status === 400) throw new Error(await readWebSourceErrorReason(res, '不支援或無法解析此線上書源'))
-  if (res.status === 428) throw new Error('此書源需要先預覽再加入')
-  if (!res.ok) throw new Error(await readWebSourceErrorReason(res, '無法加入此線上書源'))
   return res.json()
 }
 
@@ -192,15 +199,12 @@ export interface WebSourceRefreshResult {
 }
 
 export async function refreshWebSource(bookId: string): Promise<WebSourceRefreshResult> {
-  const res = await fetch(
-    apiPath(`/web-sources/${encodeURIComponent(bookId)}/refresh`),
-    { method: 'POST' },
-  )
-  checkAuthRedirect(res)
-  if (res.status === 404) throw new Error('找不到線上書')
-  if (res.status === 409) throw new Error('目錄已更新，請重試')
-  if (res.status === 400) throw new Error(await readWebSourceErrorReason(res, '此書來源目前不支援重新整理'))
-  if (!res.ok) throw new Error(await readWebSourceErrorReason(res, '重新整理章節目錄失敗'))
+  const res = await request(`/web-sources/${encodeURIComponent(bookId)}/refresh`, { method: 'POST' }, (res) => {
+    if (res.status === 404) return new Error('找不到線上書')
+    if (res.status === 409) return new Error('目錄已更新，請重試')
+    if (res.status === 400) return webSourceError('此書來源目前不支援重新整理')(res)
+    return webSourceError('重新整理章節目錄失敗')(res)
+  })
   return res.json()
 }
 
@@ -260,28 +264,26 @@ export interface WebSourceSupplementResult extends WebSourceRefreshResult {
 async function postSupplementRoute(
   bookId: string,
   action: 'preview' | 'apply' | 'undo',
+  fallback: string,
   body?: unknown,
 ): Promise<Response> {
-  const res = await fetch(
-    apiPath(`/web-sources/${encodeURIComponent(bookId)}/supplements/${action}`),
+  return request(
+    `/web-sources/${encodeURIComponent(bookId)}/supplements/${action}`,
     body === undefined
       ? { method: 'POST' }
       : { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) },
+    (res) => {
+      if (res.status === 404) return webSourceError('找不到線上書或補章紀錄')(res)
+      // LibraryPage re-runs the preview on this error.
+      if (action === 'apply' && (res.status === 409 || res.status === 410)) return new SupplementPreviewStaleError()
+      if (res.status === 409) return new Error('目錄已變更，請重新開啟書庫後再撤銷')
+      return webSourceError(fallback)(res)
+    },
   )
-  checkAuthRedirect(res)
-  if (res.status === 404) throw new Error(await readWebSourceErrorReason(res, '找不到線上書或補章紀錄'))
-  if (action === 'apply' && (res.status === 409 || res.status === 410)) {
-    // Matched by name in LibraryPage (not an exported class/const: api.ts is
-    // auto-mocked in page tests, see M-001), which then re-runs the preview.
-    throw Object.assign(new Error('預覽已過期，請重新載入'), { name: 'SupplementPreviewStaleError' })
-  }
-  if (res.status === 409) throw new Error('目錄已變更，請重新開啟書庫後再撤銷')
-  return res
 }
 
 export async function previewWebSourceSupplements(bookId: string): Promise<WebSourceSupplementPreview> {
-  const res = await postSupplementRoute(bookId, 'preview')
-  if (!res.ok) throw new Error(await readWebSourceErrorReason(res, '無法預覽補章'))
+  const res = await postSupplementRoute(bookId, 'preview', '無法預覽補章')
   return res.json()
 }
 
@@ -291,16 +293,14 @@ export async function applyWebSourceSupplements(
   candidateIds: string[],
   manualPlacements?: Array<{ id: string; insertAfterIndex: number }>,
 ): Promise<WebSourceSupplementResult> {
-  const res = await postSupplementRoute(bookId, 'apply', {
+  const res = await postSupplementRoute(bookId, 'apply', '補章失敗', {
     previewToken, candidateIds, ...(manualPlacements?.length ? { manualPlacements } : {}),
   })
-  if (!res.ok) throw new Error(await readWebSourceErrorReason(res, '補章失敗'))
   return res.json()
 }
 
 export async function undoWebSourceSupplements(bookId: string, batchId?: string): Promise<WebSourceSupplementResult> {
-  const res = await postSupplementRoute(bookId, 'undo', batchId ? { batchId } : {})
-  if (!res.ok) throw new Error(await readWebSourceErrorReason(res, '撤銷補章失敗'))
+  const res = await postSupplementRoute(bookId, 'undo', '撤銷補章失敗', batchId ? { batchId } : {})
   return res.json()
 }
 
@@ -321,14 +321,11 @@ export interface WebSourceSearchResponse {
 }
 
 export async function searchWebSources(title: string): Promise<WebSourceSearchResponse> {
-  const res = await fetch(apiPath('/web-sources/search'), {
+  const res = await request('/web-sources/search', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ title }),
-  })
-  checkAuthRedirect(res)
-  if (res.status === 400) throw new Error('請輸入搜尋書名')
-  if (!res.ok) throw new Error(await res.text())
+  }, (res) => res.status === 400 ? new Error('請輸入搜尋書名') : textError(res))
   return res.json()
 }
 
@@ -347,7 +344,7 @@ export interface WebSourceChapterWindow {
 
 export async function fetchWebSourceChapters(
   bookId: string,
-  window: { center: number; before: number; after: number; refresh?: boolean },
+  window: { center: number; before: number; after: number; refresh?: boolean; cachedOnly?: boolean },
 ): Promise<WebSourceChapterWindow> {
   const params = new URLSearchParams({
     center: String(window.center),
@@ -355,27 +352,89 @@ export async function fetchWebSourceChapters(
     after: String(window.after),
   })
   if (window.refresh === true) params.set('refresh', '1')
-  const res = await fetch(apiPath(`/web-sources/${encodeURIComponent(bookId)}/chapters?${params.toString()}`))
-  checkAuthRedirect(res)
-  if (!res.ok) throw new Error(await res.text())
+  // Only chapters the server already holds; it never contacts the source site.
+  if (window.cachedOnly === true) params.set('cachedOnly', '1')
+  const res = await request(
+    `/web-sources/${encodeURIComponent(bookId)}/chapters?${params.toString()}`,
+    undefined,
+    (res) => res.status === 429 ? sourceBusyOrError(res) : textError(res),
+  )
   return res.json()
 }
 
+/** Hashes of chapters `center` .. `center + after` as the server now serves them; server cache only. */
+export async function fetchWebSourceChapterHashes(
+  bookId: string,
+  center: number,
+  after: number,
+): Promise<{ chapters: Array<{ index: number; sourceUrl: string; contentHash: string }> }> {
+  const params = new URLSearchParams({ center: String(center), before: '0', after: String(after) })
+  const res = await request(
+    `/web-sources/${encodeURIComponent(bookId)}/chapter-hashes?${params.toString()}`,
+    undefined,
+    textError,
+  )
+  return res.json()
+}
+
+/**
+ * A 429 from the chapters endpoint means the upstream site is throttling us.
+ * The delay comes from body `retryAfterSeconds`, else the `Retry-After` header
+ * (seconds form only); without either it stays a plain Error.
+ */
+async function sourceBusyOrError(res: Response): Promise<Error> {
+  const text = await res.text()
+  type SourceBusyBody = { error?: unknown; retryAfterSeconds?: unknown }
+  let body: SourceBusyBody | null = null
+  try {
+    const parsed: unknown = JSON.parse(text)
+    if (parsed && typeof parsed === 'object') body = parsed as SourceBusyBody
+  } catch {
+    body = null
+  }
+  const bodySeconds = body?.retryAfterSeconds
+  const headerValue = res.headers.get('Retry-After')?.trim() ?? ''
+  const seconds = typeof bodySeconds === 'number' && Number.isFinite(bodySeconds)
+    ? bodySeconds
+    : /^\d+(\.\d+)?$/.test(headerValue) ? Number(headerValue) : null
+  if (seconds === null) return new Error(text)
+  const message = typeof body?.error === 'string' && body.error ? body.error : '來源站暫時限流'
+  return new SourceBusyError(message, seconds * 1000)
+}
+
+/**
+ * `reading: true` marks a prefetch started from the reader's current position; the
+ * server then bounds a non-preferred source to a short range ahead of it.
+ */
+export async function startWebSourcePrefetch(
+  bookId: string,
+  fromIndex: number,
+  options?: { reading?: boolean },
+): Promise<void> {
+  await request(`/web-sources/${encodeURIComponent(bookId)}/prefetch`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(options?.reading === true ? { fromIndex, reading: true } : { fromIndex }),
+  })
+}
+
+export async function cancelWebSourcePrefetch(bookId: string): Promise<void> {
+  await request(`/web-sources/${encodeURIComponent(bookId)}/prefetch`, {
+    method: 'DELETE',
+  })
+}
+
 export async function renameBook(id: string, title: string): Promise<Book> {
-  const res = await fetch(apiPath(`/books/${id}`), {
+  const res = await request(`/books/${id}`, {
     method: 'PATCH',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ title }),
   })
-  checkAuthRedirect(res)
-  if (!res.ok) throw new Error(await res.text())
   return res.json()
 }
 
 export async function deleteBook(id: string): Promise<void> {
-  const res = await fetch(apiPath(`/books/${id}`), { method: 'DELETE' })
-  checkAuthRedirect(res)
-  if (!res.ok) throw new Error(await res.text())
+  await request(`/books/${id}`, { method: 'DELETE' })
 }
 
 export interface Progress {
@@ -414,21 +473,17 @@ export interface ReaderSettings {
 }
 
 export async function getBookContent(id: string): Promise<string> {
-  const res = await fetch(apiPath(`/books/${id}/content`))
-  checkAuthRedirect(res)
-  if (!res.ok) throw new Error(await res.text())
+  const res = await request(`/books/${id}/content`)
   return res.text()
 }
 
 export async function* streamBookContent(
   id: string,
 ): AsyncGenerator<string, void, unknown> {
-  const res = await fetch(apiPath(`/books/${id}/content`))
-  checkAuthRedirect(res)
-  if (!res.ok) {
+  const res = await request(`/books/${id}/content`, undefined, async (res) => {
     const msg = await res.text().catch(() => String(res.status))
-    throw new Error(`${res.status}: ${msg}`)
-  }
+    return new Error(`${res.status}: ${msg}`)
+  })
   const reader = res.body!.getReader()
   const decoder = new TextDecoder()
   try {
@@ -446,9 +501,7 @@ export async function* streamBookContent(
 
 
 export async function getProgress(id: string): Promise<Progress | null> {
-  const res = await fetch(apiPath(`/books/${id}/progress`))
-  checkAuthRedirect(res)
-  if (!res.ok) throw new Error(await res.text())
+  const res = await request(`/books/${id}/progress`)
   return res.json()
 }
 
@@ -457,27 +510,15 @@ export async function saveProgress(
   data: Pick<Progress, 'positionType' | 'positionValue' | 'chapterOffset' | 'chapterProgress'>,
   keepalive = false,
 ): Promise<void> {
-  const res = await fetch(apiPath(`/books/${id}/progress`), {
+  await request(`/books/${id}/progress`, {
     method: 'POST',
     keepalive,
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(data),
   })
-  checkAuthRedirect(res)
-  if (!res.ok) throw new Error(await res.text())
 }
 
 // ── Shared progress (same normalized-title web editions form one work) ────────
-
-export interface SharedProgressChoice {
-  bookId: string
-  title: string
-  positionValue: number
-  chapterProgress: number | null
-  chapterOffset: number | null
-  manifestVersion: number
-  updatedAt: string
-}
 
 export type SharedProgressState =
   | {
@@ -488,11 +529,8 @@ export type SharedProgressState =
       chapterOffset?: number | null
       updatedAt: string | null
     }
-  | { kind: 'unmapped'; reason: string; anchorTitle: string | null; anchorBookId: string | null
-      // reason 'legacy-missing-chapter': an old per-book record whose chapter is not in its edition's current list.
-      legacyPositionValue?: number | null; chapterCount?: number }
+  | { kind: 'unmapped'; reason: string; anchorTitle: string | null; anchorBookId: string | null }
   | { kind: 'empty' }
-  | { kind: 'conflict'; choices: SharedProgressChoice[] }
 
 export interface SharedWorkMember {
   id: string
@@ -524,7 +562,6 @@ export interface SharedProgressSave {
   expectedWorkId: string
 }
 
-// Matched by name, not class (page tests auto-mock api.ts, see M-001).
 async function sharedStaleError(res: Response): Promise<Error> {
   let current: SharedWork | null = null
   try {
@@ -532,40 +569,31 @@ async function sharedStaleError(res: Response): Promise<Error> {
   } catch {
     // non-JSON conflict body
   }
-  return Object.assign(new Error('閱讀進度已在其他地方更新'), { name: 'SharedProgressStaleError', current })
+  return new SharedProgressStaleError(current)
 }
 
 async function postShared(path: string, body: unknown, keepalive = false): Promise<SharedWork> {
-  const res = await fetch(apiPath(path), {
+  const res = await request(path, {
     method: 'POST',
     keepalive,
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
-  })
-  checkAuthRedirect(res)
-  if (res.status === 409) throw await sharedStaleError(res)
-  if (!res.ok) throw new Error(await res.text())
+  }, (res) => res.status === 409 ? sharedStaleError(res) : textError(res))
   return res.json()
 }
 
 /** Null when the book is not a web member of the current user's library. */
 export async function getSharedProgress(bookId: string): Promise<SharedWork | null> {
-  const res = await fetch(apiPath(`/books/${encodeURIComponent(bookId)}/shared-progress`))
-  checkAuthRedirect(res)
-  if (res.status === 404) return null
-  if (!res.ok) throw new Error(await res.text())
-  return res.json()
+  const res = await request(
+    `/books/${encodeURIComponent(bookId)}/shared-progress`,
+    undefined,
+    (res) => res.status === 404 ? null : textError(res),
+  )
+  return res.ok ? res.json() : null
 }
 
 export function saveSharedProgress(bookId: string, body: SharedProgressSave, keepalive = false): Promise<SharedWork> {
   return postShared(`/books/${encodeURIComponent(bookId)}/shared-progress`, body, keepalive)
-}
-
-export function selectSharedProgress(
-  bookId: string,
-  body: { selectedProgressBookId: string; expectedRevision: number; expectedWorkId: string },
-): Promise<SharedWork> {
-  return postShared(`/books/${encodeURIComponent(bookId)}/shared-progress`, body)
 }
 
 export function setPreferredSource(
@@ -575,22 +603,17 @@ export function setPreferredSource(
   return postShared(`/books/${encodeURIComponent(bookId)}/preferred-source`, body)
 }
 
-export async function getSettings(bookId?: string): Promise<ReaderSettings> {
-  const url = bookId ? apiPath(`/settings?bookId=${encodeURIComponent(bookId)}`) : apiPath('/settings')
-  const res = await fetch(url)
-  checkAuthRedirect(res)
-  if (!res.ok) throw new Error(await res.text())
+export async function getSettings(): Promise<ReaderSettings> {
+  const res = await request('/settings')
   return res.json()
 }
 
 export async function saveSettings(
   settings: Omit<ReaderSettings, 'bookId'> & { bookId?: string | null },
 ): Promise<void> {
-  const res = await fetch(apiPath('/settings'), {
+  await request('/settings', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(settings),
   })
-  checkAuthRedirect(res)
-  if (!res.ok) throw new Error(await res.text())
 }

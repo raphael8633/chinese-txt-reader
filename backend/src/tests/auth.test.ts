@@ -30,7 +30,7 @@ describe('Auth middleware', () => {
     expect(res.json()).toEqual({ userId: 'dev-user' })
   })
 
-  it('with X-Forwarded-User header, returns that userId', async () => {
+  it('ignores X-Forwarded-User: the gateway does not strip it, so a client could forge it', async () => {
     process.env.NODE_ENV = 'production'
     const app = buildApp()
     const res = await app.inject({
@@ -38,8 +38,7 @@ describe('Auth middleware', () => {
       url: '/api/me',
       headers: { 'x-forwarded-user': 'alice' },
     })
-    expect(res.statusCode).toBe(200)
-    expect(res.json()).toEqual({ userId: 'alice' })
+    expect(res.statusCode).toBe(401)
   })
 
   it('with Remote-User header, returns that userId', async () => {
@@ -73,16 +72,16 @@ describe('authHook userId resolution', () => {
     process.env.NODE_ENV = originalEnv
   })
 
-  it('prefers X-Forwarded-User over Remote-User', async () => {
+  it('uses Remote-User even when a forged X-Forwarded-User names another user', async () => {
     process.env.NODE_ENV = 'production'
     const app = buildProbeApp()
     const res = await app.inject({
       method: 'GET',
       url: '/probe',
-      headers: { 'remote-user': 'raph', 'x-forwarded-user': 'alice' },
+      headers: { 'remote-user': 'reader-e2e', 'x-forwarded-user': 'raph' },
     })
     expect(res.statusCode).toBe(200)
-    expect(res.json()).toEqual({ userId: 'alice' })
+    expect(res.json()).toEqual({ userId: 'reader-e2e' })
   })
 
   it('ignores group headers now that admin gating is gone', async () => {

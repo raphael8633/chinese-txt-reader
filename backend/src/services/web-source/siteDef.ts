@@ -1,3 +1,4 @@
+import type { HostPacingConfig } from '../fetch/SafeFetchService.js'
 import type { ElementSelector, ParagraphMode } from './html.js'
 import type { ParsedWebSource, WebSourceChapter } from './types.js'
 
@@ -163,7 +164,10 @@ export type SiteDef = {
   contentStrips?: RegExp[]
   /** Raw paragraph segments matching any of these are dropped before text extraction. */
   segmentFilters?: RegExp[]
-  /** Paragraphs matching any of these are dropped (promo/domain-notice lines). */
+  /**
+   * Promo/domain-notice paragraphs to drop. A pattern must match the whole paragraph (it is
+   * applied as `^(?:…)$`), so story paragraphs that merely mention the same words survive.
+   */
   lineFilters?: RegExp[]
   /** When the paragraph split finds nothing, publish the block's plain text (site-d). */
   paragraphFallback?: 'block-text'
@@ -172,6 +176,8 @@ export type SiteDef = {
   hooks?: SiteHooks
   /** Chapter-list response cap; chapter and search pages always use 2 MB. */
   listMaxBytes?: number
+  /** The site's own request pacing, applied to every host in `hosts`. */
+  pacing?: HostPacingConfig
 }
 
 const FORBIDDEN_HEADERS = new Set(['cookie', 'authorization', 'host'])
@@ -199,6 +205,11 @@ export function validateSiteDef(site: SiteDef): SiteDef {
     if (pattern && (pattern.global || pattern.sticky)) {
       throw new Error(`SiteDef ${site.id}: ${field} must not use the g or y flag`)
     }
+  }
+
+  // `m` would let the whole-paragraph anchors match one line of a multi-line paragraph.
+  for (const [index, pattern] of (site.lineFilters ?? []).entries()) {
+    if (pattern.multiline) throw new Error(`SiteDef ${site.id}: lineFilters[${index}] must not use the m flag`)
   }
 
   for (const [name] of Object.entries(site.listFragment?.headers ?? {})) {

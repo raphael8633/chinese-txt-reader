@@ -1,5 +1,5 @@
 import { FetchBudgetExceededError, type SafeFetchService } from '../fetch/SafeFetchService.js'
-import { ensureWebSourceResponse } from './fetchGuard.js'
+import { ensureWebSourceResponse, isHostRateLimitError } from './fetchGuard.js'
 import {
   chapterUrlsOf,
   extractBookTitle,
@@ -15,7 +15,6 @@ import { tokenize, type Token } from './generic/tokenizer.js'
 import type { ParsedWebSource, WebSourceProvider, WebSourceSearchHit } from './types.js'
 import { UnsupportedWebSourceError, WebSourceParseError } from './types.js'
 
-const TIMEOUT_MS = 8000
 const MAX_BYTES = 4 * 1024 * 1024
 const MAX_CHAPTER_PARTS = 8
 /**
@@ -157,6 +156,7 @@ export class GenericWebSourceProvider implements WebSourceProvider {
       try {
         fetched = await this.fetchPage(nextUrl)
       } catch (error) {
+        if (isHostRateLimitError(error)) throw error
         // Everything already collected is still a usable book; the warning tells
         // the user it stops early rather than pretending the directory ended.
         truncation = error instanceof FetchBudgetExceededError ? 'budget' : 'error'
@@ -235,7 +235,6 @@ export class GenericWebSourceProvider implements WebSourceProvider {
   private async fetchBufferOrExplain(url: string) {
     try {
       return await this.safeFetch.fetchBuffer(url, {
-        timeoutMs: TIMEOUT_MS,
         maxBytes: MAX_BYTES,
         contentTypes: CONTENT_TYPES,
       })

@@ -11,6 +11,9 @@ interface ReaderToolbarProps {
   onToggleSources?: () => void
 }
 
+/** Desktop toolbar width; the reading column reserves it. Keep in step with `md:w-24` below. */
+export const TOOLBAR_WIDTH_PX = 96
+
 const sideStyles: Record<'left' | 'right', string> = {
   left: 'right-0 border-l md:right-auto md:left-0 md:border-l-0 md:border-r',
   right: 'right-0 border-l',

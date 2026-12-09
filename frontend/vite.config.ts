@@ -63,6 +63,7 @@ export default defineConfig({
     globals: true,
     environment: 'jsdom',
     setupFiles: ['./src/tests/setup.ts'],
+    env: { BASE_URL: '/reader/' },
     exclude: ['**/node_modules/**', '**/e2e/**'],
   },
 })

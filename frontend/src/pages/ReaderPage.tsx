@@ -6,18 +6,20 @@ import { db } from '../db.js'
 import {
   streamBookContent,
   getProgress, getSettings, saveSettings, listBooks,
-  fetchWebSourceChapters,
-  getSharedProgress, selectSharedProgress,
-  isAuthExpiredError, loginToReader,
+  fetchWebSourceChapters, fetchWebSourceChapterHashes, startWebSourcePrefetch,
+  getSharedProgress,
+  loginToReader,
   type Book, type Chapter, type Progress, type ReaderSettings,
-  type SharedProgressChoice, type SharedProgressState, type SharedWork,
+  type SharedProgressState, type SharedWork,
 } from '../api.js'
+import { AuthExpiredError, SharedProgressStaleError } from '../errors.js'
 import {
   resolveScrollTarget,
   buildChapterTextMap, getChapterTextTarget, makeChapterProgress,
   type ProgressPosition,
   splitParagraphs,
   getChapters,
+  buildTxtDocument,
   estimateParagraphHeight,
   formatParagraphForDisplay,
   getCurrentChapterIndex,
@@ -35,7 +37,7 @@ import {
   DEFAULT_SETTINGS,
 } from '../utils/readerUtils.js'
 import {
-  createSharedSession, syncedPositionOf, syncProgressBestEffort, syncSharedProgress, waitForSharedSaves, writeLocalProgress,
+  createSharedSession, sharedToProgress, syncedPositionOf, syncProgressBestEffort, syncSharedProgress, waitForSharedSaves, writeLocalProgress,
   type SharedSession, type UploadFailure,
 } from '../progressSync.js'
 import { preflightAndSetPreferred } from '../sourcePreference.js'
@@ -48,11 +50,14 @@ import {
   invalidateOfflineCopy,
   saveBookForOffline,
   settingsToLocal,
+  GLOBAL_SETTINGS_KEY,
 } from '../offline.js'
+import { CACHED_DOWNLOAD_WINDOW, compatibleCachedWebChapters, revalidateWebChapters, toLocalWebChapters } from '../webDownloadManager.js'
+import { stripAdBoilerplate } from '../../../shared/src/adBoilerplate.js'
 import { ChapterPanel } from '../components/reader/ChapterPanel.js'
 import { ProgressConflictDialog } from '../components/reader/ProgressConflictDialog.js'
 import { ReaderSettingsPanel } from '../components/reader/ReaderSettingsPanel.js'
-import { ReaderToolbar } from '../components/reader/ReaderToolbar.js'
+import { ReaderToolbar, TOOLBAR_WIDTH_PX } from '../components/reader/ReaderToolbar.js'
 
 type PendingProgress = ProgressPosition
 
@@ -68,40 +73,22 @@ interface ProgressConflict extends ProgressCandidates {
 }
 
 type SharedNotice =
-  | { kind: 'unmapped'; anchorTitle: string | null; message?: string }
-  // keepLocal: offered after a 409 so "保留目前位置" is a visible choice beside the old records.
-  | { kind: 'conflict'; choices: SharedProgressChoice[]; error?: string; keepLocal?: ProgressPosition }
+  | { kind: 'unmapped'; anchorTitle: string | null }
   | { kind: 'stale'; current: SharedWork | null; error?: string }
 
-function sharedToProgress(state: Extract<SharedProgressState, { kind: 'mapped' }>): Progress {
-  return {
-    positionType: 'chapter_index',
-    positionValue: state.positionValue,
-    ...(state.chapterProgress === null ? {} : { chapterProgress: state.chapterProgress }),
-    ...(state.chapterOffset === null || state.chapterOffset === undefined ? {} : { chapterOffset: state.chapterOffset }),
-    updatedAt: state.updatedAt ?? '',
-  }
-}
-
-/**
- * The blocking notice for an unresolved shared state. A record-choice dialog is
- * only meaningful with records to choose; without any, ask for a chapter.
- */
-function sharedNoticeFor(state: Extract<SharedProgressState, { kind: 'unmapped' | 'conflict' }>): SharedNotice {
-  if (state.kind === 'conflict') {
-    return state.choices.length ? { kind: 'conflict', choices: state.choices }
-      : { kind: 'unmapped', anchorTitle: null, message: '舊的閱讀紀錄無法對應目前的章節目錄，不會自動跳轉或覆寫進度。請選擇章節。' }
-  }
-  if (state.reason !== 'legacy-missing-chapter') return { kind: 'unmapped', anchorTitle: state.anchorTitle }
-  const { legacyPositionValue: index, chapterCount: count } = state
-  // Past the end may just mean the book was finished; never clamp, let the reader choose.
-  return { kind: 'unmapped', anchorTitle: null, message: typeof index === 'number' && typeof count === 'number' && index >= count
-    ? `舊的閱讀紀錄停在第 ${index + 1} 章，但目前的章節目錄只有 ${count} 章（可能已讀完，或目錄已更新），不會自動跳轉或覆寫進度。請選擇章節。`
-    : '舊的閱讀紀錄所在的章節已不在目前的章節目錄中，不會自動跳轉或覆寫進度。請選擇章節。' }
-}
-
 const READER_VERTICAL_PADDING_PX = 16
-const TOOLBAR_WIDTH_PX = 96 // matches md:w-24
+
+const REVALIDATE_RADIUS = 20
+const OPEN_REVEAL_TIMEOUT_MS = 6_000
+const PAGE_KEYS: Record<string, 1 | -1> = { AudioVolumeDown: 1, PageDown: 1, AudioVolumeUp: -1, PageUp: -1 }
+/** A press held this long is a selection or menu gesture, not a tap. */
+const LONG_PRESS_MS = 500
+
+function hasTextSelection(): boolean {
+  const selection = window.getSelection()
+  return selection !== null && !selection.isCollapsed && selection.toString().length > 0
+}
+const REVALIDATE_STEP = 10
 
 const WEB_CHAPTER_PLACEHOLDER = '（本章尚未載入，捲動到此處時會自動讀取。）'
 
@@ -114,7 +101,7 @@ function synthesizeWebBookText(book: Book, chapterTexts: WebChapterTexts): strin
       const text = chapterTexts[chapterIndex]
       const normalizedText = text === undefined
         ? WEB_CHAPTER_PLACEHOLDER
-        : stripMatchingChapterHeading(chapter.title, text)
+        : stripMatchingChapterHeading(chapter.title, stripAdBoilerplate(text))
       return `${chapter.title}\n\n${normalizedText}`
     })
     .join('\n\n')
@@ -138,7 +125,7 @@ function buildWebBookDocument(
     const cachedText = chapterTexts[chapterIndex]
     const body = cachedText === undefined
       ? WEB_CHAPTER_PLACEHOLDER
-      : stripMatchingChapterHeading(chapter.title, cachedText)
+      : stripMatchingChapterHeading(chapter.title, stripAdBoilerplate(cachedText))
     paragraphs.push(...splitParagraphs(transform(body), mergeHardWrap))
   }
 
@@ -215,8 +202,12 @@ export function ReaderPage() {
   const [progressConflict, setProgressConflict] = useState<ProgressConflict | null>(null)
   const [contentReady, setContentReady] = useState(false)
   const [webAutoFetchReady, setWebAutoFetchReady] = useState(false)
+  // The book whose opening restore has settled; until then the reading column stays
+  // hidden so the restore's scroll corrections never show as a jump.
+  const [revealedBookId, setRevealedBookId] = useState<string | null>(null)
   const [webChapterTexts, setWebChapterTexts] = useState<WebChapterTexts>({})
-  const [manifestChapters, setManifestChapters] = useState<Chapter[] | null>(null)
+  // Chapters of the document built from the current text and settings; null until it is built.
+  const [documentChapters, setDocumentChapters] = useState<Chapter[] | null>(null)
   const [pendingWebChapterJump, setPendingWebChapterJump] = useState<number | null>(null)
   const parentRef = useRef<HTMLDivElement>(null)
   const saveTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
@@ -267,7 +258,7 @@ export function ReaderPage() {
         writeLocalProgress(targetBookId, progress, true).catch(() => undefined)
         return
       }
-      // Unresolved/conflicting/stale shared state: nothing is written until the user chooses.
+      // Unresolved/stale shared state: nothing is written until the user chooses.
       if (session.blocked !== null) return
       writeLocalProgress(targetBookId, progress, true).catch(() => undefined)
       void syncSharedProgress(session, progress, keepalive).then(report)
@@ -301,11 +292,10 @@ export function ReaderPage() {
   const prevRawTextRef = useRef('')
   const scrollAnchorRef = useRef<{ topItemIndex: number; chapterIndex: number; offsetInChapter: number; progress: ProgressPosition } | null>(null)
   const touchStart = useRef<{ x: number; y: number } | null>(null)
+  const tapPress = useRef<{ at: number; hadSelection: boolean } | null>(null)
   const chapters = useMemo(
-    () => book?.sourceType === 'web' && manifestChapters !== null
-      ? manifestChapters
-      : getChapters(paragraphs),
-    [book?.sourceType, manifestChapters, paragraphs],
+    () => documentChapters ?? getChapters(paragraphs),
+    [documentChapters, paragraphs],
   )
   const chapterParagraphIndices = useMemo(
     () => new Set(chapters.map(chapter => chapter.index)),
@@ -340,7 +330,8 @@ export function ReaderPage() {
       const cached = estimates.get(index)
       if (cached !== undefined) return cached
       const isChapter = chapterParagraphIndices.has(index)
-      const estimate = estimateParagraphHeight(formatParagraphForDisplay(paragraphs[index] ?? ''), {
+      const text = paragraphs[index] ?? ''
+      const estimate = estimateParagraphHeight(isChapter ? formatParagraphForDisplay(text) : text, {
         ...base,
         paddingTopPx: isChapter ? settings.annotationMarginTop : settings.paddingTop,
         paddingBottomPx: isChapter ? settings.annotationMarginBottom : settings.paddingBottom,
@@ -380,21 +371,35 @@ export function ReaderPage() {
       nextTexts[chapter.index] = chapter.text
     }
     if (response.chapters.length > 0) {
-      await db.webChapterCache.bulkPut(response.chapters.map((chapter) => ({
-        bookId: targetBookId,
-        chapterIndex: chapter.index,
-        title: chapter.title,
-        sourceUrl: chapter.sourceUrl,
-        sourceTimestamp: chapter.sourceTimestamp,
-        contentHash: chapter.contentHash,
-        text: chapter.text,
-        cachedAt,
-      }))).catch(() => undefined)
+      await db.webChapterCache.bulkPut(toLocalWebChapters(targetBookId, response.chapters, cachedAt)).catch(() => undefined)
     }
     if (activeBookIdRef.current === targetBookId) {
       setWebChapterTexts((prev) => ({ ...prev, ...nextTexts }))
     }
     return nextTexts
+  }, [])
+
+  // Asks the server to keep fetching ahead from the reader's chapter, for this
+  // book and the same nearby chapters of the work's other sources. Sent once per
+  // chapter and book, failed attempts included: the next chapter asks again.
+  // Fire-and-forget: no state, no error UI, no login redirect.
+  const sentReadingPrefetchRef = useRef<{ bookId: string; centers: Set<number> } | null>(null)
+  const startReadingPrefetch = useCallback((targetBookId: string, center: number) => {
+    if (activeBookIdRef.current !== targetBookId) return
+    let sent = sentReadingPrefetchRef.current
+    if (sent?.bookId !== targetBookId) {
+      sent = { bookId: targetBookId, centers: new Set() }
+      sentReadingPrefetchRef.current = sent
+    }
+    if (sent.centers.has(center)) return
+    sent.centers.add(center)
+    void (async () => {
+      try {
+        await startWebSourcePrefetch(targetBookId, center, { reading: true })
+      } catch {
+        // Best-effort: a refused or failed prefetch leaves reading unaffected.
+      }
+    })()
   }, [])
 
   useEffect(() => {
@@ -422,7 +427,7 @@ export function ReaderPage() {
       } else if (settingsResult.status === 'fulfilled') {
         const loadedSettings = normalizeSettings(settingsResult.value)
         setSettings(loadedSettings)
-        await db.settings.put(settingsToLocal(loadedSettings, '__global__')).catch(() => undefined)
+        await db.settings.put(settingsToLocal(loadedSettings, GLOBAL_SETTINGS_KEY)).catch(() => undefined)
         if (!isActiveGeneration()) return
       }
       const serverBook = booksResult.status === 'fulfilled'
@@ -527,9 +532,9 @@ export function ReaderPage() {
           persistProgress(bookId!, pendingLocal)
           return
         }
-        if (state.kind === 'unmapped' || state.kind === 'conflict') {
+        if (state.kind === 'unmapped') {
           session.blocked = 'choice'
-          setSharedNotice(sharedNoticeFor(state))
+          setSharedNotice({ kind: 'unmapped', anchorTitle: state.anchorTitle })
         }
         initialScrollDone.current = true
         setWebAutoFetchReady(true)
@@ -566,6 +571,7 @@ export function ReaderPage() {
         initialScrollDone.current = false
         latestPositionRef.current = null
         pendingSaveRef.current = null
+        setCurrentParagraphIndex(0)
         setChapterProgress(0)
         fallbackProgressBlocked.current = false
         setStreamingDone(false)
@@ -577,9 +583,10 @@ export function ReaderPage() {
         setContentReady(false)
         setWebAutoFetchReady(false)
         setWebChapterTexts({})
-        setManifestChapters(null)
+        setDocumentChapters(null)
         setPendingWebChapterJump(null)
         webRequestedCenters.current = new Set()
+        sentReadingPrefetchRef.current = null
         sharedSessionRef.current = null
         setSharedWork(null)
         setSharedNotice(null)
@@ -609,7 +616,7 @@ export function ReaderPage() {
           getSettings(),
           listBooks(),
           db.progress.get(bookId!),
-          db.settings.get('__global__'),
+          db.settings.get(GLOBAL_SETTINGS_KEY),
           getOfflineBook(bookId!),
         ])
 
@@ -665,14 +672,7 @@ export function ReaderPage() {
         if (webBook) {
           const cachedChapters = await db.webChapterCache.where('bookId').equals(bookId!).toArray().catch(() => [])
           if (cancelled) return
-          const manifestChapters = new Map(
-            (webBook.chapters ?? []).map((chapter) => [chapter.index, chapter]),
-          )
-          const compatibleCachedChapters = cachedChapters.filter((chapter) => {
-            const manifestChapter = manifestChapters.get(chapter.chapterIndex)
-            return manifestChapter !== undefined
-              && (!manifestChapter.sourceUrl || manifestChapter.sourceUrl === chapter.sourceUrl)
-          })
+          const compatibleCachedChapters = compatibleCachedWebChapters(cachedChapters, webBook.chapters ?? [])
           const cachedTexts = Object.fromEntries(
             compatibleCachedChapters.map((chapter) => [chapter.chapterIndex, chapter.text]),
           )
@@ -711,6 +711,7 @@ export function ReaderPage() {
             return
           }
           webRequestedCenters.current.add(center)
+          startReadingPrefetch(bookId!, center)
           let fetchedTexts: WebChapterTexts
           try {
             fetchedTexts = await fetchAndCacheWebChapters(bookId!, center, 3, 3)
@@ -806,7 +807,7 @@ export function ReaderPage() {
         }
       } catch (e) {
         if (!cancelled) {
-          const sessionExpired = isAuthExpiredError(e)
+          const sessionExpired = e instanceof AuthExpiredError
           setAuthExpired(sessionExpired)
           setError(sessionExpired ? null : e instanceof Error ? e.message : 'Unknown error')
           setLoading(false)
@@ -880,10 +881,11 @@ export function ReaderPage() {
     if (book?.sourceType === 'web') {
       const document = buildWebBookDocument(book, webChapterTexts, transform, mergeHardWrap)
       setParagraphs(document.paragraphs)
-      setManifestChapters(document.chapters)
+      setDocumentChapters(document.chapters)
     } else {
-      setParagraphs(splitParagraphs(transform(rawText), mergeHardWrap))
-      setManifestChapters(null)
+      const document = buildTxtDocument(rawText, transform, mergeHardWrap)
+      setParagraphs(document.paragraphs)
+      setDocumentChapters(document.chapters)
     }
   }, [book, contentFilters, convertChinese, mergeHardWrap, rawText])
 
@@ -937,6 +939,8 @@ export function ReaderPage() {
 
   useEffect(() => {
     if (!bookId || book?.sourceType !== 'web' || !contentReady || !webAutoFetchReady) return
+    // Right after a book switch this effect still sees the previous book's state.
+    if (book.id !== bookId) return
     if (webRequestedCenters.current.has(currentChapterIndex)) return
     const targetBookId = bookId
     webRequestedCenters.current.add(currentChapterIndex)
@@ -953,6 +957,69 @@ export function ReaderPage() {
     fetchAndCacheWebChapters,
     webAutoFetchReady,
   ])
+
+  // The reader's chapter is the reading prefetch center whether its text came
+  // from this device or the server, once the initial restore has settled.
+  useEffect(() => {
+    if (!bookId || book?.sourceType !== 'web' || !contentReady || !webAutoFetchReady) return
+    // Right after a book switch this effect still sees the previous book's state;
+    // only a loaded book's own reading position counts as a prefetch center.
+    if (book.id !== bookId) return
+    startReadingPrefetch(bookId, currentChapterIndex)
+  }, [bookId, book?.id, book?.sourceType, contentReady, currentChapterIndex, startReadingPrefetch, webAutoFetchReady])
+
+  useEffect(() => {
+    if (!bookId || revealedBookId === bookId || loading) return
+    if (webAutoFetchReady && pendingProgress === null) setRevealedBookId(bookId)
+  }, [bookId, loading, pendingProgress, revealedBookId, webAutoFetchReady])
+  // Never keep the text hidden for long, whatever the restore is waiting for.
+  useEffect(() => {
+    if (!bookId) return
+    const timer = setTimeout(() => setRevealedBookId(bookId), OPEN_REVEAL_TIMEOUT_MS)
+    return () => clearTimeout(timer)
+  }, [bookId])
+
+  // Hardware keys turn pages by the tap-scroll distance: volume keys where the browser
+  // delivers them (iOS never does; Android Chrome is device-dependent) and PageUp/PageDown,
+  // which Bluetooth page turners send. Typing in a field is left alone.
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      const direction = PAGE_KEYS[event.key]
+      if (!direction || showSettings || showChapters) return
+      const target = event.target as HTMLElement | null
+      if (target?.closest?.('input, textarea, select, [contenteditable="true"]')) return
+      const container = parentRef.current
+      if (!container) return
+      event.preventDefault()
+      fallbackProgressBlocked.current = false
+      container.scrollBy({ top: direction * container.clientHeight * (settings.tapScrollPercent / 100), behavior: 'smooth' })
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [settings.tapScrollPercent, showChapters, showSettings])
+
+  // Device chapters near the reader are brought up to the text the server now serves
+  // (cross-source missing-text repair changes it as sources are added). Only the device
+  // copy is rewritten, so the open page never shifts; the next visit shows the new text.
+  // Fire-and-forget, at most once per 10 chapters of movement.
+  const revalidatedCenterRef = useRef<{ bookId: string; center: number } | null>(null)
+  useEffect(() => {
+    if (!bookId || !book || book.sourceType !== 'web' || !contentReady || !webAutoFetchReady) return
+    if (book.id !== bookId) return
+    const last = revalidatedCenterRef.current
+    if (last?.bookId === bookId && Math.abs(last.center - currentChapterIndex) < REVALIDATE_STEP) return
+    revalidatedCenterRef.current = { bookId, center: currentChapterIndex }
+    void revalidateWebChapters(
+      book,
+      { from: currentChapterIndex - REVALIDATE_RADIUS, to: currentChapterIndex + REVALIDATE_RADIUS },
+      {
+        fetchHashes: (center, after) => fetchWebSourceChapterHashes(bookId, center, after),
+        fetchCachedWindow: (center) => fetchWebSourceChapters(bookId, {
+          center, before: 0, after: CACHED_DOWNLOAD_WINDOW - 1, cachedOnly: true,
+        }),
+      },
+    ).catch(() => undefined)
+  }, [bookId, book, contentReady, currentChapterIndex, webAutoFetchReady])
 
   useEffect(() => {
     if (pendingWebChapterJump === null || book?.sourceType !== 'web') return
@@ -1164,7 +1231,7 @@ export function ReaderPage() {
   async function updateSettings(updates: Partial<ReaderSettings>) {
     const next = normalizeSettings({ ...settings, ...updates })
     setSettings(next)
-    await db.settings.put(settingsToLocal(next, '__global__')).catch(() => undefined)
+    await db.settings.put(settingsToLocal(next, GLOBAL_SETTINGS_KEY)).catch(() => undefined)
     try { await saveSettings({ ...next, bookId: null }) } catch { /* ignore */ }
   }
 
@@ -1175,20 +1242,37 @@ export function ReaderPage() {
     // Until the chosen place is restored, scrolling must not save the old one.
     initialScrollDone.current = false
     setPendingProgress(next)
-    // Either choice is written back; the row stops being pending once the cloud confirms it.
-    persistProgress(bookId, next)
+    if (source === 'server' && sharedSessionRef.current) {
+      // The shared work already holds this position; for a non-anchor edition it comes
+      // without chapterOffset, so uploading it back would only drop the in-chapter place.
+      await writeLocalProgress(bookId, next, false).catch(() => undefined)
+    } else {
+      // The row stops being pending once the cloud confirms it.
+      persistProgress(bookId, next)
+    }
     await ensureWebChapterLoaded(progressToChapterIndex(next, chapters, paragraphs.length))
+  }
+
+  /** An expired login on a user action: keep this device's position, then show the login notice the reader load shows. */
+  function showIfSessionExpired(error: unknown): boolean {
+    if (!(error instanceof AuthExpiredError)) return false
+    flushProgress()
+    setError(null)
+    setAuthExpired(true)
+    return true
   }
 
   async function ensureWebChapterLoaded(chapterIndex: number) {
     if (!bookId || book?.sourceType !== 'web' || webChapterTexts[chapterIndex] !== undefined) return
     const targetBookId = bookId
     webRequestedCenters.current.add(chapterIndex)
+    startReadingPrefetch(targetBookId, chapterIndex)
     try {
       await fetchAndCacheWebChapters(targetBookId, chapterIndex, 3, 3)
     } catch (error) {
       if (activeBookIdRef.current !== targetBookId) return
       webRequestedCenters.current.delete(chapterIndex)
+      if (showIfSessionExpired(error)) return
       setError(error instanceof Error ? error.message : 'Unknown error')
     }
   }
@@ -1213,45 +1297,35 @@ export function ReaderPage() {
       setPendingProgress(progress)
       await db.progress.put({ bookId: session.bookId, ...progress, pendingSync: false }).catch(() => undefined)
       await ensureWebChapterLoaded(progress.positionValue)
-    } else if (state.kind === 'unmapped' || state.kind === 'conflict') {
+    } else if (state.kind === 'unmapped') {
       session.blocked = 'choice'
-      setSharedNotice(sharedNoticeFor(state))
+      setSharedNotice({ kind: 'unmapped', anchorTitle: state.anchorTitle })
     } else {
       session.blocked = null
       setSharedNotice(null)
     }
   }
 
-  async function chooseSharedRecord(choice: SharedProgressChoice) {
-    const session = sharedSessionRef.current
-    if (!session || !bookId) return
-    try {
-      const next = await selectSharedProgress(bookId, {
-        selectedProgressBookId: choice.bookId, expectedRevision: session.revision, expectedWorkId: session.workId,
-      })
-      if (sharedSessionRef.current !== session) return
-      await applySharedResolution(next, session)
-    } catch (e) {
-      if (sharedSessionRef.current !== session) return
-      if (e instanceof Error && e.name === 'SharedProgressStaleError') {
-        session.blocked = 'stale'
-        setSharedNotice({ kind: 'stale', current: (e as Error & { current?: SharedWork | null }).current ?? null })
-        return
-      }
-      setSharedNotice(current => current?.kind === 'conflict'
-        ? { ...current, error: e instanceof Error ? e.message : String(e) } : current)
-    }
-  }
-
   async function currentSharedState(notice: Extract<SharedNotice, { kind: 'stale' }>): Promise<SharedWork | null> {
     if (notice.current || !bookId) return notice.current
-    try { return await getSharedProgress(bookId) } catch { return null }
+    try {
+      return await getSharedProgress(bookId)
+    } catch (e) {
+      if (e instanceof AuthExpiredError) throw e
+      return null
+    }
   }
 
   /** After a 409: move to the newer canonical position (explicit user choice). */
   async function jumpToLatestShared(notice: Extract<SharedNotice, { kind: 'stale' }>) {
     const session = sharedSessionRef.current
-    const current = await currentSharedState(notice)
+    let current: SharedWork | null
+    try {
+      current = await currentSharedState(notice)
+    } catch (e) {
+      showIfSessionExpired(e)
+      return
+    }
     if (!session || sharedSessionRef.current !== session) return
     if (!current) {
       setSharedNotice({ ...notice, error: '無法取得最新進度，請檢查網路後再試' })
@@ -1263,7 +1337,13 @@ export function ReaderPage() {
   /** After a 409: keep reading here and overwrite with this position (explicit user choice). */
   async function keepCurrentShared(notice: Extract<SharedNotice, { kind: 'stale' }>) {
     const session = sharedSessionRef.current
-    const current = await currentSharedState(notice)
+    let current: SharedWork | null
+    try {
+      current = await currentSharedState(notice)
+    } catch (e) {
+      showIfSessionExpired(e)
+      return
+    }
     if (!session || !bookId || sharedSessionRef.current !== session) return
     if (!current) {
       setSharedNotice({ ...notice, error: '無法取得最新進度，請檢查網路後再試' })
@@ -1277,25 +1357,9 @@ export function ReaderPage() {
     session.revision = current.revision
     setSharedWork(current)
     const position = latestPositionRef.current
-    // With no old records to show there is nothing to protect beyond the revision just adopted.
-    if (current.sharedProgress.kind === 'conflict' && current.sharedProgress.choices.length) {
-      // Old-client records exist: show them, with this place as one of the choices, before overwriting.
-      session.blocked = 'choice'
-      setSharedNotice({ kind: 'conflict', choices: current.sharedProgress.choices, ...(position ? { keepLocal: position } : {}) })
-      return
-    }
     session.blocked = null
     setSharedNotice(null)
     if (position) persistProgress(bookId, position)
-  }
-
-  /** Conflict dialog choice: overwrite with this device's place at the surfaced revision. */
-  function keepLocalShared(position: ProgressPosition) {
-    const session = sharedSessionRef.current
-    if (!session || !bookId || session.bookId !== bookId) return
-    session.blocked = null
-    setSharedNotice(null)
-    persistProgress(bookId, position)
   }
 
   async function readOtherSource(targetBookId: string) {
@@ -1316,11 +1380,11 @@ export function ReaderPage() {
         await readOtherSource(targetBookId)
       }
     } catch (e) {
-      if (e instanceof Error && e.name === 'SharedProgressStaleError') {
-        const current = (e as Error & { current?: SharedWork | null }).current
+      if (e instanceof SharedProgressStaleError) {
+        const current = e.current
         if (current) setSharedWork(existing => existing ? { ...existing, preferredBookId: current.preferredBookId } : existing)
         setSourceError('預設書源已在其他裝置變更，請再確認一次')
-      } else {
+      } else if (!showIfSessionExpired(e)) {
         setSourceError(e instanceof Error ? e.message : String(e))
       }
     } finally {
@@ -1330,8 +1394,8 @@ export function ReaderPage() {
 
   async function jumpToChapter(chapterIndex: number, paragraphIndex: number) {
     flushProgress()
-    // Choosing a chapter is the deliberate decision that resolves an unmapped or
-    // conflicting shared position (a 409 still needs its own choice).
+    // Choosing a chapter is the deliberate decision that resolves an unmapped
+    // shared position (a 409 still needs its own choice).
     const session = sharedSessionRef.current
     if (session?.blocked === 'choice' && session.bookId === bookId) {
       session.blocked = null
@@ -1344,12 +1408,14 @@ export function ReaderPage() {
       const targetBookId = bookId
       setPendingWebChapterJump(nextChapterIndex)
       webRequestedCenters.current.add(nextChapterIndex)
+      startReadingPrefetch(targetBookId, nextChapterIndex)
       try {
         await fetchAndCacheWebChapters(targetBookId, nextChapterIndex, 3, 3)
       } catch (error) {
         if (activeBookIdRef.current !== targetBookId) return
         webRequestedCenters.current.delete(nextChapterIndex)
         setPendingWebChapterJump(null)
+        if (showIfSessionExpired(error)) return
         setError(error instanceof Error ? error.message : 'Unknown error')
       }
       return
@@ -1385,6 +1451,11 @@ export function ReaderPage() {
       setShowChapters(false)
       return
     }
+    // Selecting text, tapping away a selection and long presses are not page turns.
+    const press = tapPress.current
+    tapPress.current = null
+    if (hasTextSelection() || press?.hadSelection) return
+    if (press && performance.now() - press.at >= LONG_PRESS_MS) return
     const container = parentRef.current
     if (!container) return
     const rect = container.getBoundingClientRect()
@@ -1448,6 +1519,7 @@ export function ReaderPage() {
     return <div className="flex items-center justify-center h-screen text-red-500" data-testid="error">{error}</div>
   }
 
+  const revealed = revealedBookId === bookId
   const toolbarOnLeft = settings.toolbarSide === 'left'
   const readerOverflowClass = showToolbar ? 'overflow-hidden md:overflow-y-auto' : 'overflow-y-auto'
   // The scroller only clears the toolbar; the 左/右邊距 settings apply inside the
@@ -1497,6 +1569,17 @@ export function ReaderPage() {
         </button>
       </div>
 
+      {!revealed && (
+        <div
+          role="status"
+          data-testid="reader-opening"
+          className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center text-sm opacity-60"
+          style={{ color: settings.textColor }}
+        >
+          正在開到上次的位置…
+        </div>
+      )}
+
       {sharedNotice?.kind === 'unmapped' && (
         <div
           role="status"
@@ -1505,9 +1588,9 @@ export function ReaderPage() {
           style={{ backgroundColor: settings.backgroundColor, color: settings.textColor,
             paddingLeft: `${contentPaddingLeft + 16}px`, paddingRight: `${contentPaddingRight + 16}px` }}
         >
-          <span>{sharedNotice.message ?? (sharedNotice.anchorTitle
+          <span>{sharedNotice.anchorTitle
             ? `此書源找不到上次閱讀的章節「${sharedNotice.anchorTitle}」，不會自動跳轉或覆寫進度。`
-            : '此書源無法對應上次閱讀的位置，不會自動跳轉或覆寫進度。')}</span>
+            : '此書源無法對應上次閱讀的位置，不會自動跳轉或覆寫進度。'}</span>
           <button
             type="button"
             onClick={() => setShowChapters(true)}
@@ -1523,7 +1606,10 @@ export function ReaderPage() {
         ref={parentRef}
         onScroll={handleScroll}
         onWheel={() => { fallbackProgressBlocked.current = false }}
-        onPointerDown={() => { fallbackProgressBlocked.current = false }}
+        onPointerDown={() => {
+          fallbackProgressBlocked.current = false
+          tapPress.current = { at: performance.now(), hadSelection: hasTextSelection() }
+        }}
         onClick={handleReaderClick}
         className={`flex-1 ${readerOverflowClass}`}
         style={{
@@ -1536,7 +1622,8 @@ export function ReaderPage() {
             scroll element stays parentRef so virtualizer measurement is unchanged. */}
         <div
           className="mx-auto w-full max-w-[42rem] md:max-w-[46rem]"
-          style={{ height: `${virtualizer.getTotalSize()}px`, position: 'relative' }}
+          // visibility (not display) keeps rows laid out so the restore can measure them.
+          style={{ height: `${virtualizer.getTotalSize()}px`, position: 'relative', visibility: revealed ? 'visible' : 'hidden' }}
         >
           {virtualizer.getVirtualItems().map(item => {
             const text = paragraphs[item.index]
@@ -1566,7 +1653,7 @@ export function ReaderPage() {
                   textIndent: isChapter ? 0 : `${settings.paragraphIndent}em`,
                   textAlign: settings.justifyText ? 'justify' : 'start',
                 }}>
-                  {formatParagraphForDisplay(text)}
+                  {isChapter ? formatParagraphForDisplay(text) : text}
                 </p>
               </div>
             )
@@ -1617,26 +1704,6 @@ export function ReaderPage() {
         />
       )}
 
-      {sharedNotice?.kind === 'conflict' && sharedWork && (
-        <SharedChoiceDialog
-          choices={sharedNotice.choices}
-          members={sharedWork.members}
-          error={sharedNotice.error}
-          settings={settings}
-          local={sharedNotice.keepLocal ? {
-            title: chapters[progressToChapterIndex(sharedNotice.keepLocal, chapters, paragraphs.length)]?.title ?? null,
-            chapterProgress: sharedNotice.keepLocal.chapterProgress ?? null,
-          } : undefined}
-          onKeepLocal={() => { if (sharedNotice.keepLocal) keepLocalShared(sharedNotice.keepLocal) }}
-          onChoose={(choice) => { void chooseSharedRecord(choice) }}
-          onPickChapter={() => {
-            // Still blocked: only an actual chapter choice resolves the conflict.
-            setSharedNotice({ kind: 'unmapped', anchorTitle: null, message: '請選擇要從哪一章繼續；選定前不會儲存進度。' })
-            setShowChapters(true)
-          }}
-        />
-      )}
-
       {txtSharedCheck === 'mismatched' && (
         <div role="status" className="pointer-events-none absolute left-1/2 top-12 z-[55] w-[calc(100%-2rem)] max-w-md -translate-x-1/2 rounded border px-3 py-2 text-sm shadow"
           style={{ backgroundColor: settings.backgroundColor, color: settings.textColor, borderColor: settings.textColor }}>
@@ -1680,72 +1747,6 @@ export function ReaderPage() {
           onChoose={chooseProgress}
         />
       )}
-    </div>
-  )
-}
-
-function formatChoiceTime(value: string): string {
-  const date = new Date(value)
-  return Number.isNaN(date.getTime()) ? '' : date.toLocaleString('zh-TW', { dateStyle: 'short', timeStyle: 'short' })
-}
-
-function SharedChoiceDialog({ choices, members, error, settings, local, onKeepLocal, onChoose, onPickChapter }: {
-  choices: SharedProgressChoice[]
-  members: SharedWork['members']
-  error?: string
-  settings: ReaderSettings
-  local?: { title: string | null; chapterProgress: number | null }
-  onKeepLocal?: () => void
-  onChoose: (choice: SharedProgressChoice) => void
-  onPickChapter: () => void
-}) {
-  const labels = formatSourceLabels(members)
-  return (
-    <div className="absolute inset-0 z-[60] flex items-center justify-center bg-black/40 px-4" role="dialog" aria-modal="true">
-      <div
-        data-testid="shared-progress-conflict"
-        className="w-full max-w-sm rounded border p-4 shadow-lg"
-        style={{ backgroundColor: settings.backgroundColor, color: settings.textColor, borderColor: settings.textColor }}
-      >
-        <h2 className="mb-2 text-base font-semibold">選擇要繼續的閱讀紀錄</h2>
-        <p className="mb-4 text-sm opacity-75">同一本書的不同書源有不同的閱讀紀錄。請選擇要繼續的位置；原有紀錄都會保留。</p>
-        {local && <p className="mb-4 text-sm opacity-75">另有不同的舊閱讀紀錄（例如其他裝置上的舊版閱讀器）；選擇「目前位置」會以此處作為共用進度，舊紀錄仍會保留。</p>}
-        {error && <p className="mb-3 text-sm text-red-600">{error}</p>}
-        <div className="flex flex-col gap-2">
-          {local && (
-            <button
-              type="button"
-              className="min-h-11 rounded border px-3 py-2 text-left text-sm"
-              style={{ borderColor: settings.textColor }}
-              onClick={onKeepLocal}
-            >
-              {['目前位置', local.title,
-                local.chapterProgress === null ? null : `${Math.floor(local.chapterProgress * 100)}%`].filter(Boolean).join(' · ')}
-            </button>
-          )}
-          {choices.map(choice => (
-            <button
-              key={choice.bookId}
-              type="button"
-              className="min-h-11 rounded border px-3 py-2 text-left text-sm"
-              style={{ borderColor: settings.textColor }}
-              onClick={() => onChoose(choice)}
-            >
-              {[labels[choice.bookId] ?? '其他書源', choice.title,
-                choice.chapterProgress === null ? null : `${Math.floor(choice.chapterProgress * 100)}%`,
-                formatChoiceTime(choice.updatedAt)].filter(Boolean).join(' · ')}
-            </button>
-          ))}
-          <button
-            type="button"
-            className="min-h-11 rounded border px-3 py-2 text-left text-sm"
-            style={{ borderColor: settings.textColor }}
-            onClick={onPickChapter}
-          >
-            自行選擇章節
-          </button>
-        </div>
-      </div>
     </div>
   )
 }

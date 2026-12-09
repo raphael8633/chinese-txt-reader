@@ -18,8 +18,9 @@ export async function authHook(req: FastifyRequest, reply: FastifyReply): Promis
     return
   }
 
-  const userId = firstHeaderValue(req.headers['x-forwarded-user'])
-    ?? firstHeaderValue(req.headers['remote-user'])
+  // Only Remote-User: the gateway's forward_auth copy_headers overwrites it from
+  // the auth server, while any other identity header would pass through from the client.
+  const userId = firstHeaderValue(req.headers['remote-user'])
 
   if (userId) {
     req.userId = userId

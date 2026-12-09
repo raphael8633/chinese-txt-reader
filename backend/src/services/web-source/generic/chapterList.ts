@@ -1,6 +1,6 @@
 import { parseChapterOrdinal } from '../../../utils/chapterOrdinal.js'
 import type { WebSourceChapter } from '../types.js'
-import { WebSourceParseError } from '../types.js'
+import { FALLBACK_BOOK_TITLE, WebSourceParseError } from '../types.js'
 import { NEXT_PAGE_PATTERN } from './content.js'
 import { analyzeDocument, MAX_ANCHORS, type AnalyzedDocument, type Anchor } from './document.js'
 import { directoryPageSignature, type ResolvedLink } from './pagination.js'
@@ -72,11 +72,6 @@ type Candidate = {
   /** Ordering only — also covers 第N頁 lists and bare numbers. */
   sequence: number | null
   hasDigits: boolean
-}
-
-/** Single-page detection: the shape every non-paginated caller still wants. */
-export function detectChapterList(tokens: Token[], responseUrl: string): ChapterListResult {
-  return finalizeChapterList([extractChapterPage(tokens, responseUrl)])
 }
 
 /**
@@ -477,7 +472,7 @@ export function extractBookTitle(document: AnalyzedDocument): string {
   if (ogTitle) return stripBookTitle(ogTitle)
   const title = findElementText(document, 'title')
   if (title) return stripBookTitle(title)
-  return '線上書源'
+  return FALLBACK_BOOK_TITLE
 }
 
 function findElementText(document: AnalyzedDocument, name: string): string | null {
@@ -515,5 +510,5 @@ function stripBookTitle(raw: string): string {
     .replace(/目[錄录].*$/u, '')
     .replace(/[_\-｜|].*$/u, '')
     .replace(/[《》]/gu, '')
-    .trim() || '線上書源'
+    .trim() || FALLBACK_BOOK_TITLE
 }

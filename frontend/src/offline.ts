@@ -88,11 +88,6 @@ export async function getLocalContentVersion(bookId: string): Promise<string | n
   return localBook?.contentVersion ?? null
 }
 
-export async function isLocallyAvailableOffline(bookId: string): Promise<boolean> {
-  const localBook = await db.books.get(bookId)
-  return !!localBook?.isAvailableOffline
-}
-
 // Flip isAvailableOffline=false but keep chunks in place. Used as a
 // safe-window marker when re-streaming a stale book: if the user kills the
 // tab mid-stream, the next offline session won't surface stale chunks.
@@ -134,7 +129,10 @@ export async function removeOfflineBook(bookId: string): Promise<void> {
   })
 }
 
-export function settingsToLocal(settings: ReaderSettings, bookId: string | null): ReaderSettings & { bookId: string | null } {
+/** The settings table key of the global (all-books) row; per-book rows use the book id. */
+export const GLOBAL_SETTINGS_KEY = '__global__'
+
+export function settingsToLocal(settings: ReaderSettings, bookId: string): ReaderSettings & { bookId: string } {
   return { ...settings, bookId }
 }
 

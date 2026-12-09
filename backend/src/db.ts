@@ -217,6 +217,10 @@ function migrateWebSourceTables(db: Database.Database): void {
   db.prepare(
     'CREATE INDEX IF NOT EXISTS idx_web_source_chapter_cache_book ON web_source_chapter_cache(book_id)',
   ).run()
+  // Chapters fetched through a dedicated provider are reused across books by URL.
+  db.prepare(
+    'CREATE INDEX IF NOT EXISTS idx_web_source_chapter_cache_source_url ON web_source_chapter_cache(source_url)',
+  ).run()
 
   // Cross-source supplements are the source of truth for chapters spliced into a
   // primary manifest from a same-title sibling book; refresh re-merges them. Every

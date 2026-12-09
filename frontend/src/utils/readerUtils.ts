@@ -2,13 +2,12 @@ import OpenCCCn2T from 'opencc-js/cn2t'
 import OpenCCT2Cn from 'opencc-js/t2cn'
 import type { MouseEvent } from 'react'
 import type { Chapter, ReaderSettings } from '../api.js'
+import {
+  chapterPattern, detectChapters, dialoguePattern, formatChapterTitle, mergeHardWrappedParagraphs,
+} from '../../../shared/src/textParsing.js'
 
 // ── Constants ────────────────────────────────────────────────────────────────
 
-export const chapterPattern = /^(第[一二三四五六七八九十百千萬万零〇兩两\d]+[章回節卷部篇]|Chapter\s+\d+)/i
-export const chapterTitlePattern = /^(第[一二三四五六七八九十百千萬万零〇兩两\d]+[章回節卷部篇]|Chapter\s+\d+)\s*(.*)$/i
-export const dialoguePattern = /^[「『"']/
-const indentPattern = /^(?:　| {2})/
 const chineseChapterMarkerPattern = /^第([一二三四五六七八九十百千萬万零〇兩两\d]+)[章回節卷部篇]\s*/
 
 const chineseDigits: Record<string, number> = {
@@ -37,43 +36,12 @@ export const DEFAULT_SETTINGS: ReaderSettings = {
 
 // Strips at most 2 leading whitespace chars (ASCII space, fullwidth space 　, NBSP) per paragraph.
 // This eliminates Chinese-novel source indentation that would double-stack with CSS textIndent.
-// Mirrors the .trim() applied in mergeHardWrappedParagraphs and the backend splitParagraphs.
+// Mirrors the .trim() applied in mergeHardWrappedParagraphs (shared/src/textParsing.ts).
 export function preserveParagraphs(text: string): string[] {
   return text
     .split(/\n+/)
     .filter(p => p.trim().length > 0)
     .map(p => p.replace(/^[ 　 ]{1,2}/, ''))
-}
-
-export function mergeHardWrappedParagraphs(text: string): string[] {
-  return text
-    .replace(/\r\n?/g, '\n')
-    .split(/\n{2,}/)
-    .flatMap(block => {
-      const paragraphs: string[] = []
-      let pending = ''
-
-      for (const raw of block.split('\n')) {
-        const line = raw.trim()
-        if (!line) continue
-        if (chapterPattern.test(line) || dialoguePattern.test(line)) {
-          if (pending) paragraphs.push(pending)
-          paragraphs.push(line)
-          pending = ''
-          continue
-        }
-        // An indented line opens a new paragraph in hard-wrapped TXT.
-        if (indentPattern.test(raw)) {
-          if (pending) paragraphs.push(pending)
-          pending = line
-          continue
-        }
-        pending = pending ? `${pending}${line}` : line
-      }
-
-      if (pending) paragraphs.push(pending)
-      return paragraphs
-    })
 }
 
 /** true merges, false preserves, 'detect' merges only text that {@link looksHardWrapped}. */
@@ -161,13 +129,6 @@ function parseChineseChapterOrdinal(token: string): number | null {
   return total + section + digit
 }
 
-export function formatChapterTitle(text: string): string {
-  const match = text.trim().match(chapterTitlePattern)
-  if (!match) return text
-  const name = match[2]?.trim()
-  return name ? `${match[1]} ${name}` : match[1]
-}
-
 export function formatParagraphForDisplay(text: string): string {
   return chapterPattern.test(text.trim()) ? formatChapterTitle(text) : text
 }
@@ -202,12 +163,43 @@ export function estimateParagraphHeight(text: string, layout: ParagraphLayout): 
   return layout.paddingTopPx + layout.paddingBottomPx + layout.paragraphSpacingPx + lines * fontSizePx * layout.lineHeight
 }
 
+/** The reader always has at least one chapter: text without headings opens at 開頭. */
 export function getChapters(paragraphs: string[]): Chapter[] {
-  const chapters = paragraphs
-    .map((paragraph, index) => ({ index, title: formatChapterTitle(paragraph.trim()).slice(0, 40) }))
-    .filter(chapter => chapterPattern.test(chapter.title))
-
+  const chapters = detectChapters(paragraphs)
   return chapters.length > 0 ? chapters : [{ index: 0, title: '開頭' }]
+}
+
+/**
+ * Splits a TXT book and finds its chapters on the text as stored, as the backend's
+ * chapters_json does, then applies the display transform (Chinese conversion,
+ * content filters) to each paragraph. Converting first would let OpenCC add or
+ * drop chapters (節 ↔ 节) and let a filter move paragraph boundaries. Heading
+ * paragraphs are formatted before conversion; body paragraphs a filter empties are dropped.
+ */
+export function buildTxtDocument(
+  text: string,
+  transform: (text: string) => string,
+  mergeHardWrap: HardWrapHandling,
+): { paragraphs: string[]; chapters: Chapter[] } {
+  const source = splitParagraphs(text, mergeHardWrap)
+  const headings = new Map(detectChapters(source).map(chapter => [chapter.index, chapter.title]))
+  const formatted = source.map((paragraph, index) => headings.has(index) ? formatChapterTitle(paragraph) : paragraph)
+  // Paragraphs hold no line breaks, so one transform over the joined text matches
+  // transforming each paragraph, and is much faster for OpenCC on a whole book.
+  const joined = transform(formatted.join('\n')).split('\n')
+  const shown = joined.length === formatted.length ? joined : formatted.map(transform)
+  const paragraphs: string[] = []
+  const chapters: Chapter[] = []
+  shown.forEach((paragraph, index) => {
+    const title = headings.get(index)
+    if (title !== undefined) {
+      chapters.push({ index: paragraphs.length, title: transform(title) })
+      paragraphs.push(paragraph)
+    } else if (paragraph.trim()) {
+      paragraphs.push(paragraph)
+    }
+  })
+  return { paragraphs, chapters: chapters.length > 0 ? chapters : [{ index: 0, title: '開頭' }] }
 }
 
 // ── Position resolution ──────────────────────────────────────────────────────
@@ -253,8 +245,8 @@ export function buildChapterTextMap(chapters: Chapter[], paragraphs: string[]): 
       const start = Math.min(Math.max(chapter.index, 0), paragraphs.length)
       const end = Math.min(chapters[index + 1]?.index ?? paragraphs.length, paragraphs.length)
       const first = paragraphs[start] ?? ''
-      const hasHeading = chapterPattern.test(first.trim())
-        || (chapter.title !== '開頭' && first === chapter.title)
+      // Every chapter opens at its heading paragraph, except the 開頭 a book without headings gets.
+      const hasHeading = chapter.title !== '開頭' || chapterPattern.test(first.trim())
       const bodyStart = Math.min(start + (hasHeading ? 1 : 0), end)
       return { start, bodyStart, end, length: prefix[end] - prefix[bodyStart] }
     }),

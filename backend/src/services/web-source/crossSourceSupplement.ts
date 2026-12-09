@@ -1,5 +1,5 @@
 import { Converter } from 'opencc-js'
-import { parseChapterOrdinal } from '../../utils/chapterOrdinal.js'
+import { parseChapterOrdinal, parseChineseNumber } from '../../utils/chapterOrdinal.js'
 
 /**
  * Same-user cross-source chapter supplementation: deterministic, name-based
@@ -33,6 +33,7 @@ export type SupplementCandidateDraft = {
 }
 
 export type AmbiguousReason = 'renamed_or_variant' | 'unbracketed' | 'mixed_with_supplement' | 'name_elsewhere' | 'no_name'
+  | 'superseded_version'
 
 export type AmbiguousSupplement = {
   reason: AmbiguousReason
@@ -52,6 +53,8 @@ export type SupplementDetection = {
   candidates: SupplementCandidateDraft[]
   ambiguous: AmbiguousSupplement[]
   excludedNotes: string[]
+  /** Gaps dismissed by loose pairing (typos, nameless chapters); audit only, never shown. */
+  looselyMatched: Array<{ primaryTitles: string[]; donorTitles: string[] }>
 }
 
 export type StoredSupplementPlacement = {
@@ -122,6 +125,120 @@ export function normalizeChapterName(title: string): string {
     .toLowerCase()
 }
 
+// Numeral runs inside a chapter name. 万/亿 stay units, so 十万 and 10万 agree.
+const CHINESE_NUMERAL_RUN = /[零〇一二三四五六七八九十百千两]+/g
+/** A trailing part marker such as (上) or (一), on the NFKC-simplified title. */
+const PART_SUFFIX = /\(\s*([一二三四五六七八九十百上中下终完\d]+)\s*\)\s*$/
+/** Loose pairing is skipped for gaps larger than this (it is quadratic in the gap). */
+const MAX_LOOSE_GAP = 30
+
+function arabicNumerals(name: string): string {
+  return name.replace(CHINESE_NUMERAL_RUN, (run) => {
+    const value = parseChineseNumber(run)
+    return value === null ? run : String(value)
+  })
+}
+
+/**
+ * The key detection aligns on: the normalized name with numerals written in Arabic
+ * digits (一個/1個) and the book title removed, since some sites drop it from chapter
+ * names (藍白社長空缺！/長空缺！). A book title under two characters is kept, as
+ * removing it would cut ordinary words apart.
+ */
+export function createSupplementMatchKey(bookTitle?: string): (title: string) => string {
+  const book = bookTitle
+    ? arabicNumerals(simplify(bookTitle).replace(/[\s\p{P}\p{S}_]+/gu, '').toLowerCase())
+    : ''
+  return (title) => {
+    const name = arabicNumerals(normalizeChapterName(title))
+    return book.length >= 2 ? name.split(book).join('') : name
+  }
+}
+
+export function editDistance(a: string, b: string): number {
+  let previous = Array.from({ length: b.length + 1 }, (_, i) => i)
+  for (let i = 1; i <= a.length; i += 1) {
+    const current = [i]
+    for (let j = 1; j <= b.length; j += 1) {
+      current[j] = Math.min(previous[j] + 1, current[j - 1] + 1, previous[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1))
+    }
+    previous = current
+  }
+  return previous[b.length]
+}
+
+function partMarker(title: string): string | null {
+  const match = simplify(title).match(PART_SUFFIX)
+  return match ? arabicNumerals(match[1]) : null
+}
+
+/**
+ * A typo or variant spelling of the same name (撲所迷離/撲朔迷離): within an edit
+ * distance of a third of the longer key, but never across different part markers or
+ * numbers (對峙(上)/(下), 第七/第八監獄), and never for names under three characters.
+ */
+function looselySameName(a: AlignChapter, aKey: string, b: AlignChapter, bKey: string): boolean {
+  if (!aKey || !bKey) return false
+  if (aKey === bKey) return true
+  const aPart = partMarker(a.title)
+  const bPart = partMarker(b.title)
+  if (aPart !== null && bPart !== null && aPart !== bPart) return false
+  // Conflicting numbers: each side has one the other lacks. One side merely having
+  // an extra number (許七安的謀劃(一) / 許七安的謀劃, where 七 is a digit too) is fine.
+  const aDigits: string[] = aKey.match(/\d+/g) ?? []
+  const bDigits: string[] = bKey.match(/\d+/g) ?? []
+  if (aDigits.some((n) => !bDigits.includes(n)) && bDigits.some((n) => !aDigits.includes(n))) return false
+  if (Math.min(aKey.length, bKey.length) < 3) return false
+  return editDistance(aKey, bKey) <= Math.floor(Math.max(aKey.length, bKey.length) / 3)
+}
+
+/**
+ * Whether every donor story chapter of an anchored gap is accounted for by the
+ * primary's own chapters there: an in-order loose name match, or, between those,
+ * equal-length runs paired position by position where each pair has a nameless side
+ * (第36章 / 第三十六章 隔空靜脈注射). This is weaker evidence than a name match, so
+ * it only dismisses a gap; it never anchors one, so it cannot make a leftover donor
+ * chapter look safely bracketed.
+ */
+function gapAccountedFor(
+  primaryBlock: AlignChapter[],
+  donorStories: AlignChapter[],
+  keyOf: Map<AlignChapter, string>,
+): boolean {
+  const p = primaryBlock.filter((chapter) => isStoryChapterTitle(chapter.title))
+  const d = donorStories
+  if (d.length === 0 || p.length === 0 || p.length > MAX_LOOSE_GAP || d.length > MAX_LOOSE_GAP) return false
+  const same = (i: number, j: number) => looselySameName(p[i], keyOf.get(p[i])!, d[j], keyOf.get(d[j])!)
+  const lcs = Array.from({ length: p.length + 1 }, () => new Array<number>(d.length + 1).fill(0))
+  for (let i = p.length - 1; i >= 0; i -= 1) {
+    for (let j = d.length - 1; j >= 0; j -= 1) {
+      lcs[i][j] = same(i, j) ? lcs[i + 1][j + 1] + 1 : Math.max(lcs[i + 1][j], lcs[i][j + 1])
+    }
+  }
+  const matches: Array<[number, number]> = []
+  for (let i = 0, j = 0; i < p.length && j < d.length;) {
+    if (same(i, j) && lcs[i][j] === lcs[i + 1][j + 1] + 1) {
+      matches.push([i, j])
+      i += 1
+      j += 1
+    } else if (lcs[i + 1][j] >= lcs[i][j + 1]) i += 1
+    else j += 1
+  }
+  let pFrom = 0
+  let dFrom = 0
+  for (const [i, j] of [...matches, [p.length, d.length] as [number, number]]) {
+    const primaryRun = p.slice(pFrom, i)
+    const donorRun = d.slice(dFrom, j)
+    if (donorRun.length > 0) {
+      if (primaryRun.length !== donorRun.length) return false
+      if (donorRun.some((chapter, k) => keyOf.get(chapter) !== '' && keyOf.get(primaryRun[k]) !== '')) return false
+    }
+    pFrom = i + 1
+    dFrom = j + 1
+  }
+  return true
+}
+
 /** A chapter-ordinal-like story title that is not an author note. */
 export function isStoryChapterTitle(title: string): boolean {
   const simplified = simplify(title).replace(LIST_INDEX, '')
@@ -190,12 +307,37 @@ function longestIncreasingByB(pairs: Array<[number, number]>): Array<[number, nu
   return result.reverse()
 }
 
+function supersededInBracket(
+  stories: AlignChapter[],
+  donorAfter: AlignChapter | undefined,
+  donorBefore: AlignChapter | undefined,
+  ordinalOf: (chapter: AlignChapter) => number | null,
+): AlignChapter[] {
+  if (!donorAfter || !donorBefore) return []
+  const after = ordinalOf(donorAfter)
+  const before = ordinalOf(donorBefore)
+  if (after === null || before === null || after >= before) return []
+  const beforePart = partMarker(donorBefore.title)
+  return stories.filter((chapter) => {
+    const ordinal = ordinalOf(chapter)
+    if (ordinal === null || ordinal < before) return false
+    // 對峙(上) ahead of 對峙(下) shares the ordinal legitimately.
+    return !(ordinal === before && beforePart !== null && partMarker(chapter.title) !== null)
+  })
+}
+
 export function detectSupplementCandidates(
   primary: AlignChapter[],
   donor: AlignChapter[],
+  options: { bookTitle?: string } = {},
 ): SupplementDetection {
-  const primaryNames = primary.map((chapter) => normalizeChapterName(chapter.title))
-  const donorNames = donor.map((chapter) => normalizeChapterName(chapter.title))
+  const matchKey = createSupplementMatchKey(options.bookTitle)
+  const primaryNames = primary.map((chapter) => matchKey(chapter.title))
+  const donorNames = donor.map((chapter) => matchKey(chapter.title))
+  const keyOf = new Map<AlignChapter, string>([
+    ...primary.map((chapter, position): [AlignChapter, string] => [chapter, primaryNames[position]]),
+    ...donor.map((chapter, position): [AlignChapter, string] => [chapter, donorNames[position]]),
+  ])
   const donorNameOf = new Map(donor.map((chapter, position) => [chapter, donorNames[position]]))
   const pairs = alignByName(primaryNames, donorNames)
   const matchedPrimary = new Set(pairs.map(([i]) => i))
@@ -223,6 +365,7 @@ export function detectSupplementCandidates(
   const candidates: SupplementCandidateDraft[] = []
   const ambiguous: AmbiguousSupplement[] = []
   const excludedNotes: string[] = []
+  const looselyMatched: SupplementDetection['looselyMatched'] = []
   for (let k = 0; k + 1 < bounds.length; k += 1) {
     const [pStart, dStart] = bounds[k]
     const [pEnd, dEnd] = bounds[k + 1]
@@ -231,6 +374,15 @@ export function detectSupplementCandidates(
     const allStories = donorBlock.filter((chapter) => isStoryChapterTitle(chapter.title))
     excludedNotes.push(...donorBlock.filter((chapter) => !isStoryChapterTitle(chapter.title)).map((c) => c.title))
     const primaryBlock = primary.slice(pStart + 1, pEnd)
+    const interior = pStart >= 0 && pEnd < primary.length
+    if (interior && !primaryBlock.some((chapter) => chapter.isSupplement)
+      && gapAccountedFor(primaryBlock, allStories, keyOf)) {
+      looselyMatched.push({
+        primaryTitles: primaryBlock.map((chapter) => chapter.title),
+        donorTitles: allStories.map((chapter) => chapter.title),
+      })
+      continue
+    }
     const afterTitle = pStart >= 0 ? primary[pStart].title : null
     const context = (donorPosition = dStart + 1) => ({
       primaryBefore: primary.slice(Math.max(0, pStart - 1), pStart + 1).map(chapter => chapter.title),
@@ -265,6 +417,22 @@ export function detectSupplementCandidates(
         afterTitle,
         ...context(donor.indexOf(chapter)),
       })
+    }
+    // A donor chapter numbered at or past the donor's own next anchor, inside a
+    // run whose anchors count upwards, is an old version the site kept after the
+    // author rewrote or renamed it (藍白社: 第61-69章 old run ahead of 第61章 口令).
+    // Ordinals are compared within the donor only.
+    const superseded = supersededInBracket(stories, donor[dStart], donor[dEnd], ordinalOf)
+    if (superseded.length > 0) {
+      ambiguous.push({
+        reason: 'superseded_version',
+        donorTitles: superseded.map((chapter) => chapter.title),
+        donorUrls: superseded.map((chapter) => chapter.url),
+        primaryTitles: [primary[pEnd].title],
+        afterTitle,
+        ...context(donor.indexOf(superseded[0])),
+      })
+      for (const chapter of superseded) stories.splice(stories.indexOf(chapter), 1)
     }
     if (stories.length === 0) continue
 
@@ -306,7 +474,7 @@ export function detectSupplementCandidates(
       seq,
     }))
   }
-  return { matchedCount: pairs.length, candidates, ambiguous, excludedNotes }
+  return { matchedCount: pairs.length, candidates, ambiguous, excludedNotes, looselyMatched }
 }
 
 /**

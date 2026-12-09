@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest'
-import { FetchBudgetExceededError } from '../../fetch/SafeFetchService.js'
+import { FetchBudgetExceededError, HostCoolingDownError } from '../../fetch/SafeFetchService.js'
 import { GenericWebSourceProvider } from '../GenericWebSourceProvider.js'
+import { directoryPageSignature } from '../generic/pagination.js'
+import { isContinuationPart } from '../generic/urls.js'
 import { fixture, providerFor } from './GenericFixtureHarness.js'
 
 describe('GenericWebSourceProvider url handling', () => {
@@ -286,6 +288,29 @@ describe('GenericWebSourceProvider directory pagination', () => {
     expect(parsed.warnings?.[0]).toBe('通用解析（信心：低）：請確認章節數與首尾章名')
   })
 
+  // A short directory would make a refresh retire the chapters it failed to reach.
+  it('fails the whole parse when a later page meets a cooling host', async () => {
+    const { provider } = providerFor({
+      ...pagedDirectory(),
+      'https://paged.example/b/1/1028/index_2.html': { error: new HostCoolingDownError('paged.example', 15_000) },
+    })
+
+    await expect(provider.parseChapterList(listUrl)).rejects.toBeInstanceOf(HostCoolingDownError)
+  })
+
+  it('fails the whole parse when a later page answers 429', async () => {
+    const { provider } = providerFor({
+      ...pagedDirectory(),
+      'https://paged.example/b/1/1028/index_2.html': {
+        html: '<html>Too Many Requests</html>', statusCode: 429, headers: { 'retry-after': '600' },
+      },
+    })
+
+    await expect(provider.parseChapterList(listUrl)).rejects.toMatchObject({
+      name: 'WebSourceHttpError', statusCode: 429, retryAfterMs: 600_000,
+    })
+  })
+
   it('makes no extra request for a directory that carries no page links', async () => {
     const url = 'https://novel.example/book/20451/'
     const { provider, safeFetch } = providerFor({ [url]: { html: fixture('ul-utf8-list.html') } })
@@ -555,5 +580,17 @@ describe('GenericWebSourceProvider encoding detection', () => {
       name: 'WebSourceParseError',
       message: expect.stringContaining('此網址不是網頁'),
     })
+  })
+})
+
+describe('generic URL keys ignore a trailing slash', () => {
+  it('gives a directory page the same signature with or without one, keeping the root path', () => {
+    expect(directoryPageSignature(new URL('https://books.test/book/1/')).key).toBe('/book/1')
+    expect(directoryPageSignature(new URL('https://books.test/book/1')).key).toBe('/book/1')
+    expect(directoryPageSignature(new URL('https://books.test/')).key).toBe('/')
+  })
+
+  it('treats a page parameter on the slash-less path as the next part of the chapter', () => {
+    expect(isContinuationPart(new URL('https://books.test/c/1/'), new URL('https://books.test/c/1?page=2'))).toBe(true)
   })
 })

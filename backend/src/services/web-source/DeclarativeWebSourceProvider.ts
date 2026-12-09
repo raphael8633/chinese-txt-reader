@@ -1,16 +1,17 @@
 import iconv from 'iconv-lite'
-import type { SafeFetchService } from '../fetch/SafeFetchService.js'
-import { percentEncodeBytes } from './htmlUtils.js'
+import type { HostPacingConfig, SafeFetchService } from '../fetch/SafeFetchService.js'
+import { decodeHtmlEntities } from '../../utils/htmlEntities.js'
 import { toSimplifiedQuery } from './textConversion.js'
 import { ensureWebSourceResponse } from './fetchGuard.js'
 import {
   cleanText,
-  decodeHtmlEntities,
   extractAllBalancedElements,
   extractElement,
   extractFirstElementInner,
   extractSearchHits,
+  forceGlobal,
   getFirstAttr,
+  percentEncodeBytes,
   resolveUrl,
   splitParagraphs,
   stripScriptsAndStyles,
@@ -27,12 +28,11 @@ import type {
   SiteEncoding,
   TitleSelector,
 } from './siteDef.js'
-import { UnsupportedWebSourceError, WebSourceParseError } from './types.js'
+import { FALLBACK_BOOK_TITLE, UnsupportedWebSourceError, WebSourceParseError } from './types.js'
 import type { ParsedWebSource, WebSourceProvider, WebSourceSearchHit } from './types.js'
 
 type SafeFetchLike = Pick<SafeFetchService, 'fetchText'>
 
-const TIMEOUT_MS = 8000
 const CHAPTER_MAX_BYTES = 2 * 1024 * 1024
 const SEARCH_MAX_BYTES = 2 * 1024 * 1024
 const DEFAULT_LIST_MAX_BYTES = 4 * 1024 * 1024
@@ -43,8 +43,10 @@ export class DeclarativeWebSourceProvider implements WebSourceProvider {
   readonly displayName: string
   readonly displayHost: string
   readonly listUrlExample: string
+  readonly pacing?: ReadonlyArray<{ host: string; config: HostPacingConfig }>
   private readonly site: SiteDef
   private readonly hosts: Set<string>
+  private readonly lineFilters: RegExp[]
 
   constructor(site: SiteDef, private readonly safeFetch: SafeFetchLike) {
     this.site = validateSiteDef(site)
@@ -53,6 +55,9 @@ export class DeclarativeWebSourceProvider implements WebSourceProvider {
     this.displayHost = site.displayHost
     this.listUrlExample = site.listUrlExample
     this.hosts = new Set(site.hosts.map((host) => host.toLowerCase()))
+    this.lineFilters = (site.lineFilters ?? []).map(wholeParagraph)
+    const pacing = site.pacing
+    if (pacing) this.pacing = [...this.hosts].map((host) => ({ host, config: pacing }))
   }
 
   getChapterKey(url: string): string | null {
@@ -98,7 +103,6 @@ export class DeclarativeWebSourceProvider implements WebSourceProvider {
       ? percentEncodeBytes(iconv.encode(keyword, 'gbk'))
       : encodeURIComponent(keyword)
     const response = await this.safeFetch.fetchText(fillTemplate(def.url, { q: encoded }), {
-      timeoutMs: TIMEOUT_MS,
       maxBytes: SEARCH_MAX_BYTES,
       encoding: def.responseEncoding ?? this.site.encoding,
       ...(def.method === 'POST'
@@ -141,7 +145,6 @@ export class DeclarativeWebSourceProvider implements WebSourceProvider {
 
     const listUrl = this.toListUrl(url)
     const listPage = await this.safeFetch.fetchText(listUrl, {
-      timeoutMs: TIMEOUT_MS,
       maxBytes: this.site.listMaxBytes ?? DEFAULT_LIST_MAX_BYTES,
       encoding: this.site.encoding,
     })
@@ -212,7 +215,6 @@ export class DeclarativeWebSourceProvider implements WebSourceProvider {
   /** A chapter-sized fetch, guarded — the hook's `fetchText` shares it with recovery passes. */
   private async fetchChapterPage(url: string, encoding?: SiteEncoding) {
     const response = await this.safeFetch.fetchText(url, {
-      timeoutMs: TIMEOUT_MS,
       maxBytes: CHAPTER_MAX_BYTES,
       encoding: encoding ?? this.site.encoding,
     })
@@ -238,7 +240,6 @@ export class DeclarativeWebSourceProvider implements WebSourceProvider {
       Object.entries(fragment.headers).map(([name, value]) => [name, fillTemplate(value, values)]),
     )
     const response = await this.safeFetch.fetchText(fillTemplate(fragment.url, values), {
-      timeoutMs: TIMEOUT_MS,
       maxBytes: this.site.listMaxBytes ?? DEFAULT_LIST_MAX_BYTES,
       encoding: this.site.encoding,
       method: fragment.method,
@@ -250,15 +251,26 @@ export class DeclarativeWebSourceProvider implements WebSourceProvider {
   }
 
   private extractTitle(html: string): string {
+    // Sites name the book in the page <title> for SEO. A selector hit that <title> does
+    // not contain is some other element sharing the markup (a recommendation card after
+    // a layout change), so it yields to a later selector and is only used as a last resort.
+    const docTitle = compactTitle(stripTags(extractFirstElementInner(html, { tag: 'title' }) ?? ''))
+    let unconfirmed: string | null = null
     for (const entry of this.site.title.selectors) {
-      const selector = typeof entry === 'object' && 'select' in entry ? entry.select : entry
-      const inner = extractFirstElementInner(html, toSelector(selector))
+      const selector = toSelector(typeof entry === 'object' && 'select' in entry ? entry.select : entry)
+      const inner = extractFirstElementInner(html, selector)
       // A matched-but-empty element still wins; the class providers branch on the match.
       if (inner === null) continue
       const preStrip = typeof entry === 'object' && 'select' in entry ? entry.preStrip : []
-      return stripTitle(applyStrips(stripTags(inner), preStrip), this.site.title.strips)
+      const title = stripTitle(applyStrips(stripTags(inner), preStrip), this.site.title.strips)
+      const fromDocTitle = selector.tag === 'title'
+      if (!fromDocTitle && title && docTitle && !docTitle.includes(compactTitle(title))) {
+        unconfirmed ??= title
+        continue
+      }
+      return title
     }
-    return '線上書源'
+    return unconfirmed ?? FALLBACK_BOOK_TITLE
   }
 
   private extractChapterLinks(
@@ -332,17 +344,25 @@ export class DeclarativeWebSourceProvider implements WebSourceProvider {
   /** Paragraph text of one content block; `''` when the block holds none. */
   private renderParagraphs(block: string): string {
     const strips = this.site.contentStrips ?? []
-    const filters = this.site.lineFilters ?? []
     const paragraphs = splitParagraphs(block, this.site.paragraphs, strips, this.site.segmentFilters ?? [])
-      .filter((line) => !filters.some((filter) => filter.test(line)))
+      .filter((paragraph) => !this.lineFilters.some((filter) => filter.test(paragraph)))
     if (paragraphs.length > 0) return paragraphs.join('\n\n')
     // site-d serves some chapters as naked text with no paragraph markup at all.
     return this.site.paragraphFallback === 'block-text' ? cleanText(block, strips) : ''
   }
 }
 
+/** A line filter drops a paragraph only when it matches the paragraph from end to end. */
+function wholeParagraph(filter: RegExp): RegExp {
+  return new RegExp(`^(?:${filter.source})$`, filter.flags)
+}
+
 function toSelector(selector: TitleSelector): ElementSelector {
   return selector === 'h1' || selector === 'title' ? { tag: selector } : selector
+}
+
+function compactTitle(value: string): string {
+  return value.replace(/\s+/g, '')
 }
 
 function applyStrips(value: string, strips: RegExp[]): string {
@@ -435,7 +455,7 @@ function sliceBetweenMarkers(
     end = cleaned.length
   }
 
-  const startPattern = new RegExp(content.start.source, ensureGlobal(content.start.flags))
+  const startPattern = forceGlobal(content.start)
   let start = -1
   let marker: RegExpExecArray | null
   while ((marker = startPattern.exec(cleaned)) !== null) {
@@ -446,10 +466,6 @@ function sliceBetweenMarkers(
   return start < 0 ? null : cleaned.slice(start, end)
 }
 
-function ensureGlobal(flags: string): string {
-  return flags.includes('g') ? flags : `${flags}g`
-}
-
 /** Index of an end marker's match, `-1` when it does not match at all. */
 function findMarker(html: string, marker: EndMarkerDef): number {
   const { pattern, pick } = marker instanceof RegExp ? { pattern: marker, pick: 'first' as const } : marker
@@ -457,7 +473,7 @@ function findMarker(html: string, marker: EndMarkerDef): number {
     return new RegExp(pattern.source, pattern.flags.replace(/[gy]/g, '')).exec(html)?.index ?? -1
   }
   // site-e ends at the last `</div>` when the page_dir footer is absent.
-  const scan = new RegExp(pattern.source, ensureGlobal(pattern.flags))
+  const scan = forceGlobal(pattern)
   let last = -1
   let match: RegExpExecArray | null
   while ((match = scan.exec(html)) !== null) {

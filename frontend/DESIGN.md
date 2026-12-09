@@ -11,9 +11,12 @@ colors:
   primaryAction: "emerald-500 fill, neutral-950 text, hover emerald-400"
   positiveOutline: "emerald-700 border, emerald-100 text, hover bg emerald-950"
   confirmInfo: "cyan-700 border, cyan-900/40 bg, cyan-100 text, hover cyan-900/60"
+  infoOutline: "cyan-700 border, cyan-100 text, hover bg cyan-950"   # secondary confirm/info actions
+  infoBanner: "cyan-800 border, cyan-950 bg, cyan-100 text; its buttons cyan-600 border, cyan-50 text, hover cyan-900"
   warning: "amber-700 border, amber-950 bg (alerts), amber-100 text"
   destructive: "red-700/800 border, red-900/40 or red-950 bg, red-100/200 text"
   toggleOn: "teal-500"          # ReaderSettingsPanel switch only; existing exception, do not spread
+  currentChapter: "#059669 (emerald-600) text"  # ChapterPanel current row; the panel otherwise follows reader theme colors
 typography:
   ui: "Tailwind default sans; text-sm body, text-xs meta, text-base dialog titles (font-semibold)"
   reading: "User-controlled (fontSize, lineHeight, letterSpacing, fontWeight, colors) — never hard-code in reader view"
@@ -24,7 +27,8 @@ shape:
 ---
 
 ## Principles
-- Chrome serves the text: no gradients, no glows, no decorative illustration, no shadow except dialog `shadow-xl`.
+- Chrome serves the text: no gradients, no glows, no decorative illustration.
+- Shadows only on layers floating above the page: `shadow-xl` for `Dialog` and the desktop `PanelOverlay` shell; `shadow-lg` for reader-view popovers and dialogs (progress conflict, stale shared progress, source switch) and the mobile toolbar drawer (`md:shadow-none` when docked); plain `shadow` for the floating TXT mismatch notice and the settings toggle knob. In-flow cards, rows and buttons get none; the library page has no shadows.
 - Color carries meaning, never decoration: emerald = create/primary, cyan = confirm/info, amber = caution, red = destructive/error. Everything else is neutral.
 - Outline buttons by default (`border` + transparent bg + hover tint); only the single primary action on a screen is filled.
 - Copy is zh-Hant; keep English technical labels (TXT, PWA, URL) as-is.
@@ -33,6 +37,8 @@ shape:
 - Dialog: `fixed inset-0 bg-black/60` backdrop → `max-w-sm rounded-lg border-neutral-700 bg-neutral-900 p-4`; Escape closes; confirm in cyan, destructive confirm in red.
 - Alert banner: `role="alert" rounded border p-3` with warning or destructive palette; action buttons inside use the same hue outline.
 - Panels (settings, chapters): reuse `PanelOverlay` + sticky tabs; do not create new modal patterns.
+- Reader opening state: the reading column stays `visibility: hidden` (rows still lay out for the restore) until the saved position is restored, at most 6 s; meanwhile a centered `role="status"` line in the reader's own text color at 60% opacity. No spinner or bar.
+- External link row (library footer): `border-t border-neutral-800` divider, then a full-width neutral outline `<a>` with a trailing `↗` in neutral-500; opens in a new tab.
 
 ## Don't
 - Don't add a new hue (indigo/violet/rose) or Tailwind theme tokens without updating this file.

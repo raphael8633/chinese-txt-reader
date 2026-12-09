@@ -5,8 +5,12 @@ import {
   extractBalancedElement,
   extractFirstElementInner,
   extractSearchHits,
+  getFirstAttr,
+  percentEncodeBytes,
+  resolveUrl,
   splitParagraphs,
   stripScriptsAndStyles,
+  stripTags,
   stripTitle,
 } from '../html.js'
 
@@ -32,6 +36,19 @@ describe('extractBalancedElement', () => {
   it('matches a class as a whole word, not a substring', () => {
     const html = '<div class="contents-extra">wrong</div><div class="a content b">right</div>'
     expect(extractBalancedElement(html, { tag: 'div', by: 'class', value: 'content' })).toBe('right')
+  })
+
+  it('treats a class as a whitespace-delimited token, so a hyphenated compound never matches', () => {
+    // site-a recommendation cards render `novel-item-title`; `\btitle\b` used to accept it.
+    const html = '<span class="novel-item-title">推薦書</span><span class="x title">書名</span>'
+    expect(extractBalancedElement(html, { tag: 'span', by: 'class', value: 'title' })).toBe('書名')
+    expect(extractBalancedElement('<span class="title-bar">bar</span>', { tag: 'span', by: 'class', value: 'title' }))
+      .toBeNull()
+  })
+
+  it('matches an unquoted class only as the whole value', () => {
+    const selector = { tag: 'ul', by: 'class', value: 'list', unquoted: true } as const
+    expect(extractBalancedElement('<ul class=list-hot>hot</ul><ul class=list>right</ul>', selector)).toBe('right')
   })
 
   it('strips scripts first so a literal closing tag inside a script cannot truncate', () => {
@@ -77,6 +94,34 @@ describe('cleanText', () => {
 
   it('applies extra strips before text extraction', () => {
     expect(cleanText('a<!--PAGE 2-->b', [/<!--PAGE\s+\d+-->/gi])).toBe('ab')
+  })
+})
+
+describe('stripTags', () => {
+  it('drops scripts, styles and tags, decodes entities and collapses whitespace', () => {
+    expect(stripTags('<script>var a = "<b>x</b>"</script><style>p{}</style><b>第一章</b>\n  &amp;  <i>開始</i> '))
+      .toBe('第一章 & 開始')
+  })
+})
+
+describe('getFirstAttr', () => {
+  it('reads double-quoted, single-quoted and unquoted values', () => {
+    expect(getFirstAttr('<a href="/a/1.html">', 'href')).toBe('/a/1.html')
+    expect(getFirstAttr("<a href = '/a/2.html'>", 'href')).toBe('/a/2.html')
+    expect(getFirstAttr('<a href=/a/3.html class=x>', 'href')).toBe('/a/3.html')
+    expect(getFirstAttr('<a class="x">', 'href')).toBeNull()
+  })
+})
+
+describe('resolveUrl', () => {
+  it('resolves a relative href against the page url', () => {
+    expect(resolveUrl('https://books.test/b/1/', '../2/index.html')).toBe('https://books.test/b/2/index.html')
+  })
+})
+
+describe('percentEncodeBytes', () => {
+  it('percent-encodes every byte as upper-case hex', () => {
+    expect(percentEncodeBytes(Buffer.from([0xb4, 0xf3, 0x41, 0x0a]))).toBe('%B4%F3%41%0A')
   })
 })
 

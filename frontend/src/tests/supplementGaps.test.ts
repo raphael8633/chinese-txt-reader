@@ -84,6 +84,33 @@ describe('buildCandidateGaps', () => {
       'after: 5 34 | ·',
     ])
   })
+
+  it('locates the donor context by source URL, not by title, when the donor lists the same title twice', () => {
+    const reposted = toc('d', ['30', '31', '32', '33', '34', '32', '35'])
+    const [gap] = buildCandidateGaps(target, new Map([['donor', reposted]]), [
+      candidate({ id: 'late', title: '32', url: 'https://d.test/5', insertAfterIndex: 2 }),
+    ])
+    expect(view(gap.rows)).toEqual([
+      'before: 2 30 | 4 33',
+      'before: 3 31 | 5 34',
+      'current: · | 6 32 [late]',
+      'after: 4 33 | 7 35',
+      'after: 5 34 | ·',
+    ])
+  })
+
+  it('lists only the candidate when its URL is not in the donor table of contents', () => {
+    const [gap] = buildCandidateGaps(target, new Map([['donor', donor]]), [
+      candidate({ id: 'gone', title: '32', url: 'https://d.test/gone', insertAfterIndex: 2 }),
+    ])
+    expect(view(gap.rows)).toEqual([
+      'before: 2 30 | ·',
+      'before: 3 31 | ·',
+      'current: · | ? 32 [gone]',
+      'after: 4 33 | ·',
+      'after: 5 34 | ·',
+    ])
+  })
 })
 
 describe('buildAmbiguityRows', () => {
@@ -127,6 +154,13 @@ describe('buildAmbiguityRows', () => {
       primaryBefore: ['不在目錄'], primaryTitles: ['某章'], primaryAfter: [], donorTitles: ['某章'],
     }))
     expect(view(rows)).toEqual(['before: ? 不在目錄 | ·', 'current: ? 某章 | ? 某章'])
+  })
+
+  it('omits chapter numbers when every context title is in the table of contents but not contiguously', () => {
+    const rows = buildAmbiguityRows(toc('t', ['甲', '乙', '丙', '丁']), item({
+      primaryBefore: ['甲'], primaryTitles: ['丙'], primaryAfter: [], donorTitles: ['丙之二'],
+    }))
+    expect(view(rows)).toEqual(['before: ? 甲 | ·', 'current: ? 丙 | ? 丙之二'])
   })
 })
 
@@ -187,6 +221,7 @@ describe('groupSupplementEntries', () => {
         ambiguity({ reason: 'name_elsewhere', afterTitle: '4', primaryTitles: ['2'] }),
         ambiguity({ reason: 'no_name', afterTitle: '2', primaryTitles: ['3'] }),
         ambiguity({ reason: 'no_name', afterTitle: '3' }),
+        ambiguity({ reason: 'superseded_version', afterTitle: '3', primaryTitles: ['4'] }),
         ambiguity({ reason: 'renamed_or_variant', afterTitle: '1', donorBookId: 'cz', donorDisplayName: '站點A', primaryTitles: ['2'] }),
       ],
     })
@@ -200,6 +235,7 @@ describe('groupSupplementEntries', () => {
       'pending_supplement 1 站點B',
       'mixed_with_supplement 2 站點B',
       'no_name 2 站點B',
+      'superseded_version 3 站點B',
       'name_elsewhere 4 站點B',
     ])
   })

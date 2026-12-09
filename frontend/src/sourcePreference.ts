@@ -1,4 +1,5 @@
 import { fetchWebSourceChapters, getSharedProgress, setPreferredSource, type SharedWork } from './api.js'
+import { AuthExpiredError } from './errors.js'
 
 /**
  * Persists a work's preferred (default) source only after the target proves
@@ -19,7 +20,9 @@ export async function preflightAndSetPreferred(
     try {
       const window = await fetchWebSourceChapters(targetBookId, { center, before: 0, after: 0 })
       readable = window.chapters.some(chapter => chapter.text.trim().length > 0)
-    } catch {
+    } catch (e) {
+      // An expired login says nothing about the source; the caller shows the login entry.
+      if (e instanceof AuthExpiredError) throw e
       readable = false
     }
   }

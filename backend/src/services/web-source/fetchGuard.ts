@@ -1,9 +1,15 @@
-import type { SafeFetchTextResult } from '../fetch/SafeFetchService.js'
+import { HostCoolingDownError, parseRetryAfter, type SafeFetchTextResult } from '../fetch/SafeFetchService.js'
+import { classifyCloudflare, type CloudflareKind } from './cloudflareClassifier.js'
 
 export class WebSourceBlockedError extends Error {
-  constructor(host: string) {
-    super(`${host} 目前以 Cloudflare 阻擋本服務的伺服器，暫時無法從伺服器端讀取（來源站反爬蟲策略，非網址問題）`)
+  readonly kind: CloudflareKind
+
+  constructor(host: string, kind: CloudflareKind) {
+    super(kind === 'challenge'
+      ? `${host} 目前對本服務的伺服器出 Cloudflare challenge（來源站機率性驗證，可稍後重試；非網址問題）`
+      : `${host} 以 Cloudflare block page 封鎖本服務的伺服器（IP 信譽或 WAF 規則，重試無效；非網址問題）`)
     this.name = 'WebSourceBlockedError'
+    this.kind = kind
   }
 }
 
@@ -21,7 +27,15 @@ export class WebSourceHttpError extends Error {
   }
 }
 
-const CLOUDFLARE_BODY_MARKERS = ['just a moment', 'attention required! | cloudflare', 'cf-chl', '_cf_chl_opt']
+/**
+ * A host's rate limit (a 429, or the cooldown it started). Passes that otherwise
+ * tolerate a failed request must rethrow these: a result missing the pages the
+ * limit kept out reads as a shorter book.
+ */
+export function isHostRateLimitError(error: unknown): boolean {
+  return error instanceof HostCoolingDownError
+    || (error instanceof WebSourceHttpError && error.statusCode === 429)
+}
 
 // registration of a web source must tell the user WHY a fetch failed; SafeFetchService
 // returns non-2xx bodies as ordinary text, so classification happens here.
@@ -30,41 +44,13 @@ export function ensureWebSourceResponse(
 ): void {
   if (response.statusCode < 400) return
   const host = new URL(response.url).hostname
-  if (response.statusCode === 403 && isCloudflareChallenge(response)) {
-    throw new WebSourceBlockedError(host)
+  if (response.statusCode === 403) {
+    const kind = classifyCloudflare(response)
+    if (kind) throw new WebSourceBlockedError(host, kind)
   }
   throw new WebSourceHttpError(
     host,
     response.statusCode,
     response.statusCode === 429 ? parseRetryAfter(response.headers['retry-after']) : null,
   )
-}
-
-function isCloudflareChallenge(
-  response: Pick<SafeFetchTextResult, 'statusCode' | 'headers' | 'text'>,
-): boolean {
-  if (firstHeader(response.headers['cf-mitigated'])) return true
-  if (firstHeader(response.headers.server)?.toLowerCase() === 'cloudflare') return true
-  const body = response.text.slice(0, 4096).toLowerCase()
-  return CLOUDFLARE_BODY_MARKERS.some((marker) => body.includes(marker))
-}
-
-function firstHeader(value: string | string[] | undefined): string | undefined {
-  return Array.isArray(value) ? value[0] : value
-}
-
-function parseRetryAfter(value: string | string[] | undefined): number | null {
-  const raw = firstHeader(value)?.trim()
-  if (!raw) return null
-
-  let delayMs: number
-  if (/^\d+$/.test(raw)) {
-    delayMs = Number.parseInt(raw, 10) * 1000
-  } else {
-    const retryAt = Date.parse(raw)
-    if (!Number.isFinite(retryAt)) return null
-    delayMs = retryAt - Date.now()
-  }
-  if (!Number.isFinite(delayMs)) return null
-  return Math.max(1_000, Math.min(5 * 60_000, delayMs))
 }

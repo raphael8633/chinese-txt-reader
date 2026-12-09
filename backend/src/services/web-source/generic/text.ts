@@ -1,4 +1,4 @@
-import { decodeHtmlEntities } from '../htmlUtils.js'
+import { decodeHtmlEntities } from '../../../utils/htmlEntities.js'
 import type { Token } from './tokenizer.js'
 
 /**

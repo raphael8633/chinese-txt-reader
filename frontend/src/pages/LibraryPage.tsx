@@ -2,11 +2,12 @@ import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'reac
 import { useNavigate } from 'react-router-dom'
 import {
   applyWebSourceSupplements,
+  cancelWebSourcePrefetch,
   createWebSource,
   deleteBook,
   fetchWebSourceChapters,
+  fetchWebSourceChapterHashes,
   getBookContent,
-  isAuthExpiredError,
   listWebSourceProviders,
   loginToReader,
   previewWebSource,
@@ -14,6 +15,7 @@ import {
   refreshWebSource,
   renameBook,
   searchWebSources,
+  startWebSourcePrefetch,
   undoWebSourceSupplements,
   type Book,
   type Chapter,
@@ -26,11 +28,14 @@ import {
   listBooks,
   uploadBook,
 } from '../api.js'
+import { AuthExpiredError, SharedProgressStaleError, SupplementPreviewStaleError } from '../errors.js'
 import { db } from '../db.js'
 import { listOfflineBooks, removeOfflineBook, saveBookForOffline, syncOfflineWorkIds } from '../offline.js'
 import {
+  CACHED_DOWNLOAD_WINDOW,
   cancelWebBookDownload,
   clearWebBookDownload,
+  compatibleCachedWebChapters,
   getSnapshot as getDownloadSnapshot,
   getDownloadState,
   startWebBookDownload,
@@ -39,7 +44,7 @@ import {
   type WebDownloadState,
 } from '../webDownloadManager.js'
 import { AppUpdateControl } from '../AppUpdateBanner.js'
-import { ConfirmDialog, PromptDialog } from '../components/Dialog.js'
+import { ConfirmDialog, DialogShell, PromptDialog } from '../components/Dialog.js'
 import { remapWebChapterPosition } from '../utils/webSourceUtils.js'
 import {
   groupSupplementEntries, type CandidateGap, type GapCell, type GapRow, type SupplementEntry,
@@ -47,6 +52,7 @@ import {
 import { WEB_SOURCE_NAMES, formatSourceLabels, formatSourceName } from '../utils/sourceLabels.js'
 import { preflightAndSetPreferred } from '../sourcePreference.js'
 import { rekeyWebChapterCache } from '../webChapterCacheRekey.js'
+import { sharedToProgress } from '../progressSync.js'
 
 const LIBRARY_LOAD_TIMEOUT_MS = 8_000
 
@@ -62,20 +68,10 @@ function withSharedProgress(book: Book): Book {
   const shared = book.sharedProgress
   if (!shared) return book
   if (shared.kind !== 'mapped') return { ...book, progress: null }
-  return {
-    ...book,
-    progress: {
-      positionType: shared.positionType,
-      positionValue: shared.positionValue,
-      ...(shared.chapterProgress === null ? {} : { chapterProgress: shared.chapterProgress }),
-      ...(shared.chapterOffset === null || shared.chapterOffset === undefined ? {} : { chapterOffset: shared.chapterOffset }),
-      updatedAt: shared.updatedAt ?? '',
-    },
-  }
+  return { ...book, progress: sharedToProgress(shared) }
 }
 
 function formatProgressLabel(book: Book): string {
-  if (book.sharedProgress?.kind === 'conflict') return '需選擇進度'
   if (book.sharedProgress?.kind === 'unmapped') return '需選擇章節'
   const progress = book.progress
   if (!progress) return '未開始'
@@ -155,6 +151,7 @@ const SUPPLEMENT_AMBIGUITY_REASONS: Record<string, string> = {
   conflicting_donors: '多個來源在此處提供不同章節',
   pending_supplement: '已有尚未放入目錄的補章紀錄',
   no_name: '只有章號沒有章名，無法確認是否與本書其他章節重複',
+  superseded_version: '補源目錄裡章號與後面的章節重複，疑似作者改寫前的舊版',
 }
 
 type SupplementPanelState = {
@@ -229,6 +226,8 @@ export function LibraryPage() {
   const [partialWebBookIds, setPartialWebBookIds] = useState<Set<string>>(new Set())
   const [offlineMode, setOfflineMode] = useState(false)
   const [authExpired, setAuthExpired] = useState(false)
+  // Readable right after an awaited load: did it end in the expired-session library?
+  const sessionExpiredRef = useRef(false)
   const [error, setError] = useState<string | null>(null)
   const [renamingBook, setRenamingBook] = useState<Book | null>(null)
   // 合併到…: a rename into another work's title; the server regroups by title.
@@ -281,12 +280,7 @@ export function LibraryPage() {
       await Promise.all(books.map(async (book) => {
         if (book.sourceType !== 'web' || !offlineBookIds.has(book.id) || !book.chapters?.length) return
         const cached = await db.webChapterCache.where('bookId').equals(book.id).toArray().catch(() => [])
-        const chapterByIndex = new Map(book.chapters.map(chapter => [chapter.index, chapter]))
-        const compatible = new Set(cached.flatMap((row) => {
-          const chapter = chapterByIndex.get(row.chapterIndex)
-          if (!chapter || (chapter.sourceUrl && chapter.sourceUrl !== row.sourceUrl)) return []
-          return [row.chapterIndex]
-        }))
+        const compatible = new Set(compatibleCachedWebChapters(cached, book.chapters).map(row => row.chapterIndex))
         if (book.chapters.some(chapter => !compatible.has(chapter.index))) partial.add(book.id)
       }))
       if (!cancelled) setPartialWebBookIds(partial)
@@ -294,6 +288,33 @@ export function LibraryPage() {
     void inspectPartialCopies()
     return () => { cancelled = true }
   }, [books, offlineBookIds, downloadCacheRevision])
+
+  /** Shows only the downloaded books; `sessionExpired` adds the manual login entry. */
+  function showOfflineLibrary(localBooks: Book[], sessionExpired: boolean) {
+    booksRef.current = localBooks
+    setBooks(localBooks)
+    setOfflineBookIds(new Set(localBooks.map(book => book.id)))
+    setOfflineMode(true)
+    setAuthExpired(sessionExpired)
+    sessionExpiredRef.current = sessionExpired
+  }
+
+  /** An action found the login expired: switch to the offline library with its login entry, as a load does. */
+  async function showSessionExpired() {
+    const generation = ++loadGenerationRef.current
+    loadControllerRef.current?.abort()
+    setError(null)
+    const localBooks = await listOfflineBooks()
+    if (loadGenerationRef.current !== generation) return
+    showOfflineLibrary(localBooks, true)
+    setLoading(false)
+  }
+
+  /** A user action failed: an expired login gets the login entry, anything else its message. */
+  function showActionError(e: unknown) {
+    if (e instanceof AuthExpiredError) void showSessionExpired()
+    else setError(e instanceof Error ? e.message : String(e))
+  }
 
   /** Loads the library; resolves to the online list, or null when it fell back or was superseded. */
   async function fetchBooks(): Promise<Book[] | null> {
@@ -329,6 +350,7 @@ export function LibraryPage() {
       setBooks(booksWithLocalProgress)
       setOfflineMode(false)
       setAuthExpired(false)
+      sessionExpiredRef.current = false
       const localBooks = await listOfflineBooks()
       if (!isCurrent()) return null
       setOfflineBookIds(new Set(localBooks.map(book => book.id)))
@@ -339,15 +361,11 @@ export function LibraryPage() {
       const errorMessage = e instanceof Error ? e.message : String(e)
       const connectionFailed = e instanceof TypeError
       const timedOut = e instanceof LibraryLoadTimeoutError
-      const sessionExpired = isAuthExpiredError(e)
+      const sessionExpired = e instanceof AuthExpiredError
       if (connectionFailed || sessionExpired || timedOut) {
         const localBooks = await listOfflineBooks()
         if (!isCurrent()) return null
-        booksRef.current = localBooks
-        setBooks(localBooks)
-        setOfflineBookIds(new Set(localBooks.map(book => book.id)))
-        setOfflineMode(true)
-        setAuthExpired(sessionExpired)
+        showOfflineLibrary(localBooks, sessionExpired)
         if (timedOut) setError(errorMessage)
         else if (localBooks.length === 0 && connectionFailed) setError(errorMessage)
       } else {
@@ -406,7 +424,7 @@ export function LibraryPage() {
       await uploadBook(file)
       await fetchBooks()
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e))
+      showActionError(e)
     } finally {
       setUploading(false)
     }
@@ -435,7 +453,7 @@ export function LibraryPage() {
       setWebSourcePreview(preview)
     } catch (e) {
       if (requestGenerationRef.current !== generation) return
-      setError(e instanceof Error ? e.message : String(e))
+      showActionError(e)
     } finally {
       if (requestGenerationRef.current === generation) setPreviewingWebSource(false)
     }
@@ -468,7 +486,7 @@ export function LibraryPage() {
       const library = await fetchBooks()
       if (library) await offerSupplementsAfterAdd(book.id, library)
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e))
+      showActionError(e)
     } finally {
       setAddingWebSource(false)
     }
@@ -525,7 +543,7 @@ export function LibraryPage() {
       }
     } catch (e) {
       if (requestGenerationRef.current !== generation) return
-      setError(e instanceof Error ? e.message : String(e))
+      showActionError(e)
     } finally {
       if (requestGenerationRef.current === generation) setSearchingWebSources(false)
     }
@@ -551,7 +569,7 @@ export function LibraryPage() {
       // The server regroups works by normalized title; reload its membership/preference.
       await fetchBooks()
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e))
+      showActionError(e)
     } finally {
       setSavingBookId(null)
     }
@@ -566,7 +584,6 @@ export function LibraryPage() {
       await Promise.allSettled([
         removeOfflineBook(book.id),
         db.progress.delete(book.id),
-        db.settings.delete(book.id),
       ])
       setOfflineBookIds(current => {
         const next = new Set(current)
@@ -575,7 +592,7 @@ export function LibraryPage() {
       })
       setBooks(current => current.filter(item => item.id !== book.id))
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e))
+      showActionError(e)
     } finally {
       setSavingBookId(null)
     }
@@ -597,12 +614,12 @@ export function LibraryPage() {
         item.workId === result.workId ? { ...item, ...preference } : item
       )))
     } catch (e) {
-      if (e instanceof Error && e.name === 'SharedProgressStaleError') {
-        setError('預設書源已在其他裝置變更，已重新載入書庫')
-        await fetchBooks()
+      if (e instanceof SharedProgressStaleError) {
+        // fetchBooks clears the error when it starts, so the notice goes after a reload that succeeded.
+        if (await fetchBooks()) setError('預設書源已在其他裝置變更，已重新載入書庫')
         return
       }
-      setError(e instanceof Error ? e.message : String(e))
+      showActionError(e)
     } finally {
       setSavingBookId(null)
     }
@@ -617,7 +634,7 @@ export function LibraryPage() {
       setError(null)
       await action()
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e))
+      showActionError(e)
     } finally {
       manifestActionRef.current = false
       setSavingBookId(null)
@@ -764,7 +781,7 @@ export function LibraryPage() {
           ? await applyWebSourceSupplements(book.id, panel.preview.previewToken, chosen.map(candidate => candidate.id), manualPlacements)
           : await applyWebSourceSupplements(book.id, panel.preview.previewToken, chosen.map(candidate => candidate.id))
       } catch (e) {
-        if (!(e instanceof Error && e.name === 'SupplementPreviewStaleError')) throw e
+        if (!(e instanceof SupplementPreviewStaleError)) throw e
         setError(`${e.message}；已重新載入補章預覽，請再確認一次。`)
         await reloadSupplementPreview(panel)
         return
@@ -795,6 +812,11 @@ export function LibraryPage() {
   async function reloadSupplementPreview(panel: SupplementPanelState) {
     try {
       const library = await fetchBooks()
+      // The load already switched to the expired-session library and its login entry.
+      if (!library && sessionExpiredRef.current) {
+        setSupplementPanel(null)
+        return
+      }
       const book = library?.find(item => item.id === panel.book.id)
       if (!book?.chapters) throw new Error('無法載入最新章節目錄，請重新開啟書庫後再預覽補章')
       if (book.workId && book.supplementBookId !== book.id) {
@@ -814,7 +836,7 @@ export function LibraryPage() {
       setError('預覽已過期，請重新載入；已載入最新章節目錄，請重新確認補章。')
     } catch (e) {
       setSupplementPanel(null)
-      setError(e instanceof Error ? e.message : String(e))
+      showActionError(e)
     }
   }
 
@@ -841,7 +863,20 @@ export function LibraryPage() {
           after: 7,
           ...(options?.refreshExisting ? { refresh: true } : {}),
         })
-      ), options)
+      ), {
+        ...options,
+        fetchCachedWindow: (chapterIndex) => fetchWebSourceChapters(book.id, {
+          center: chapterIndex,
+          before: 0,
+          after: CACHED_DOWNLOAD_WINDOW - 1,
+          cachedOnly: true,
+        }),
+        fetchChapterHashes: (center, after) => fetchWebSourceChapterHashes(book.id, center, after),
+        prefetch: {
+          start: (fromIndex) => startWebSourcePrefetch(book.id, fromIndex),
+          cancel: () => cancelWebSourcePrefetch(book.id),
+        },
+      })
       return
     }
     try {
@@ -851,7 +886,7 @@ export function LibraryPage() {
       await saveBookForOffline(book, text)
       setOfflineBookIds(current => new Set(current).add(book.id))
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e))
+      showActionError(e)
     } finally {
       setSavingBookId(null)
     }
@@ -1436,6 +1471,7 @@ export function LibraryPage() {
           })}
         </div>
       )}
+      {!loading && <ReadingListLink />}
       </div>
 
       {renamingBook && (
@@ -1476,6 +1512,26 @@ export function LibraryPage() {
   )
 }
 
+/** End-of-library way out to the reading list, so the next book is easy to find after finishing one. */
+function ReadingListLink() {
+  // Deployment-specific (frontend/.env.production); builds without it show no link.
+  const url = import.meta.env.VITE_READING_LIST_URL
+  if (!url) return null
+  return (
+    <nav aria-label="閱讀推薦" className="mt-6 border-t border-neutral-800 pt-4">
+      <a
+        href={url}
+        target="_blank"
+        rel="noopener noreferrer"
+        className="flex min-h-11 items-center justify-between rounded border border-neutral-700 px-3 py-2 text-sm text-neutral-200 hover:bg-neutral-800 sm:min-h-9"
+      >
+        <span>閱讀推薦清單</span>
+        <span aria-hidden="true" className="text-neutral-500">↗</span>
+      </a>
+    </nav>
+  )
+}
+
 function logWebSourceDiagnostics(
   action: 'create' | 'refresh' | 'supplement' | 'supplement-undo',
   details: Record<string, unknown>,
@@ -1502,27 +1558,23 @@ function MergeDialog({ book, works, onCancel, onPick }: {
   const needle = query.trim().toLowerCase()
   const shown = works.filter(work => !needle || work.title.toLowerCase().includes(needle))
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 px-4" onClick={onCancel}>
-      <div role="dialog" aria-modal="true" aria-labelledby="merge-dialog-title" onClick={event => event.stopPropagation()}
-        className="flex max-h-[80vh] w-full max-w-sm flex-col rounded-lg border border-neutral-700 bg-neutral-900 p-4 text-neutral-100 shadow-xl">
-        <h2 id="merge-dialog-title" className="text-base font-semibold">合併到其他作品</h2>
-        <p className="mt-1 text-sm text-neutral-400">
-          {`「${book.title.trim()}」會改名為所選作品的書名，成為它的書源並共用閱讀進度；兩邊進度不同時，保留較近期讀到的位置。之後改回原名即可拆開。`}
-        </p>
-        <input type="search" aria-label="搜尋書名" value={query} onChange={event => setQuery(event.target.value)} placeholder="搜尋書名"
-          className="mt-3 rounded border border-neutral-700 bg-neutral-950 px-3 py-2 text-sm" />
-        <ul className="mt-2 grid gap-1 overflow-y-auto">
-          {shown.map(work => (
-            <li key={work.id}>
-              <button type="button" onClick={() => onPick(work)}
-                className="min-h-11 w-full rounded px-3 py-2 text-left text-sm hover:bg-neutral-800">{work.title.trim()}</button>
-            </li>
-          ))}
-          {shown.length === 0 && <li className="px-3 py-2 text-sm text-neutral-400">沒有符合的作品</li>}
-        </ul>
-        <button type="button" onClick={onCancel} className="mt-3 min-h-11 rounded border border-neutral-700 px-4 py-2 text-sm hover:bg-neutral-800">取消</button>
-      </div>
-    </div>
+    <DialogShell title="合併到其他作品" onClose={onCancel} panelClassName="flex max-h-[80vh] flex-col">
+      <p className="text-sm text-neutral-400">
+        {`「${book.title.trim()}」會改名為所選作品的書名，成為它的書源並共用閱讀進度；兩邊進度不同時，保留較近期讀到的位置。之後改回原名即可拆開。`}
+      </p>
+      <input type="search" aria-label="搜尋書名" value={query} onChange={event => setQuery(event.target.value)} placeholder="搜尋書名"
+        className="mt-3 rounded border border-neutral-700 bg-neutral-950 px-3 py-2 text-sm" />
+      <ul className="mt-2 grid gap-1 overflow-y-auto">
+        {shown.map(work => (
+          <li key={work.id}>
+            <button type="button" onClick={() => onPick(work)}
+              className="min-h-11 w-full rounded px-3 py-2 text-left text-sm hover:bg-neutral-800">{work.title.trim()}</button>
+          </li>
+        ))}
+        {shown.length === 0 && <li className="px-3 py-2 text-sm text-neutral-400">沒有符合的作品</li>}
+      </ul>
+      <button type="button" onClick={onCancel} className="mt-3 min-h-11 rounded border border-neutral-700 px-4 py-2 text-sm hover:bg-neutral-800">取消</button>
+    </DialogShell>
   )
 }
 
@@ -1752,6 +1804,12 @@ function SupplementPreviewPanel({
   )
 }
 
+/** Local wall-clock HH:MM (24-hour, zero-padded) for an epoch-ms timestamp. */
+function formatClockTime(epochMs: number): string {
+  const time = new Date(epochMs)
+  return `${String(time.getHours()).padStart(2, '0')}:${String(time.getMinutes()).padStart(2, '0')}`
+}
+
 function WebDownloadProgress({
   state,
   onDismiss,
@@ -1763,8 +1821,14 @@ function WebDownloadProgress({
 }) {
   const ratio = state.total > 0 ? Math.min(1, state.downloaded / state.total) : 0
   const pct = Math.round(ratio * 100)
+  const progressCount = `已下載 ${state.downloaded}/${state.total} 章`
+  const waitingUntil = state.status === 'running' ? state.waitingUntil : undefined
   const statusLine =
-    state.status === 'running' ? `下載中 ${state.downloaded}/${state.total} 章（${pct}%）`
+    waitingUntil !== undefined && state.waitReason === 'source-busy'
+      ? `來源站限流，${formatClockTime(waitingUntil)} 自動繼續（${progressCount}）`
+    : waitingUntil !== undefined
+      ? `連線失敗，${formatClockTime(waitingUntil)} 自動重試（${progressCount}）`
+    : state.status === 'running' ? `下載中 ${state.downloaded}/${state.total} 章（${pct}%）`
     : state.status === 'completed' ? `離線下載完成（共 ${state.total} 章）`
     : state.status === 'cancelled' ? `已取消下載（已保留 ${state.downloaded}/${state.total} 章，下次可續傳）`
     : state.status === 'auth-expired' ? `Session 已過期：已保留 ${state.downloaded}/${state.total} 章。登入後可續傳`

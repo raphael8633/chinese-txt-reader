@@ -180,6 +180,8 @@ const AMBIGUITY_GROUPS: Record<string, SupplementEntryGroup> = {
   name_elsewhere: 'present',
   mixed_with_supplement: 'present',
   pending_supplement: 'present',
+  // The book already has the rewritten version at this spot.
+  superseded_version: 'present',
 }
 
 function ambiguityGroup(item: WebSourceSupplementAmbiguity): SupplementEntryGroup {

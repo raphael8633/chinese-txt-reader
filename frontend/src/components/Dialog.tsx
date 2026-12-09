@@ -6,9 +6,12 @@ interface DialogShellProps {
   onClose: () => void
   children: ReactNode
   'data-testid'?: string
+  /** Extra classes for the panel, e.g. a height cap with a scrolling list. */
+  panelClassName?: string
 }
 
-function DialogShell({ title, onClose, children, 'data-testid': testId }: DialogShellProps) {
+/** Backdrop, panel and title of every app dialog; Escape and a backdrop click close it. */
+export function DialogShell({ title, onClose, children, 'data-testid': testId, panelClassName }: DialogShellProps) {
   const titleId = `dialog-title-${title.replace(/\s+/g, '-')}`
 
   useEffect(() => {
@@ -31,7 +34,7 @@ function DialogShell({ title, onClose, children, 'data-testid': testId }: Dialog
       aria-labelledby={titleId}
       data-testid={testId}
     >
-      <div className="w-full max-w-sm rounded-lg border border-neutral-700 bg-neutral-900 p-4 text-neutral-100 shadow-xl">
+      <div className={`w-full max-w-sm rounded-lg border border-neutral-700 bg-neutral-900 p-4 text-neutral-100 shadow-xl ${panelClassName ?? ''}`}>
         <h2 id={titleId} className="mb-3 text-base font-semibold">{title}</h2>
         {children}
       </div>

@@ -32,15 +32,12 @@ describe('shared progress API', () => {
     expect(fetchMock.mock.calls[0][1]).toMatchObject({ method: 'POST', keepalive: true, body: JSON.stringify(body) })
   })
 
-  it('selects an old saved record and changes the preferred source with expected previous ID', async () => {
+  it('changes the preferred source with the expected previous ID', async () => {
     const fetchMock = vi.fn().mockImplementation(async () => json(work))
     vi.stubGlobal('fetch', fetchMock)
-    const { selectSharedProgress, setPreferredSource } = await import('../api.js')
-    await selectSharedProgress('a', { selectedProgressBookId: 'b', expectedRevision: 0, expectedWorkId: 'w1' })
-    expect(fetchMock.mock.calls[0][0]).toBe('/reader/api/books/a/shared-progress')
-    expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual({ selectedProgressBookId: 'b', expectedRevision: 0, expectedWorkId: 'w1' })
+    const { setPreferredSource } = await import('../api.js')
     await setPreferredSource('a', { preferredBookId: 'b', expectedPreferredBookId: 'a' })
-    expect(fetchMock.mock.calls[1][0]).toBe('/reader/api/books/a/preferred-source')
+    expect(fetchMock.mock.calls[0][0]).toBe('/reader/api/books/a/preferred-source')
     fetchMock.mockResolvedValueOnce(json({ error: 'Stale preference', current: work }, 409))
     const error = await setPreferredSource('a', { preferredBookId: 'b', expectedPreferredBookId: 'x' }).catch((e: unknown) => e) as Error
     expect(error.name).toBe('SharedProgressStaleError')
@@ -50,7 +47,8 @@ describe('shared progress API', () => {
     const redirected = new Response('<html>login</html>', { status: 200 })
     Object.defineProperty(redirected, 'redirected', { value: true })
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue(redirected))
-    const { getSharedProgress, AuthExpiredError } = await import('../api.js')
+    const { getSharedProgress } = await import('../api.js')
+    const { AuthExpiredError } = await import('../errors.js')
     await expect(getSharedProgress('a')).rejects.toBeInstanceOf(AuthExpiredError)
   })
 })

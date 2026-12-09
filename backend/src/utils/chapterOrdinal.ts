@@ -1,4 +1,7 @@
-const CHAPTER_ORDINAL_PATTERN = /^第([一二三四五六七八九十百千萬万零〇兩两\d]+)[章回節卷部篇]/
+/** Character class of the numerals a `第N章` heading is written with. */
+export const CHAPTER_NUMERAL_CLASS = '[一二三四五六七八九十百千萬万零〇兩两\\d]'
+
+const CHAPTER_ORDINAL_PATTERN = new RegExp(`^第(${CHAPTER_NUMERAL_CLASS}+)[章回節卷部篇]`)
 
 const DIGITS: Record<string, number> = {
   零: 0,
@@ -37,7 +40,7 @@ export function parseChapterOrdinal(title: string): number | null {
   return parseChineseNumber(token)
 }
 
-function parseChineseNumber(token: string): number | null {
+export function parseChineseNumber(token: string): number | null {
   if (![...token].some((character) => character in UNITS)) {
     const digits = [...token].map((character) => DIGITS[character])
     if (digits.some((digit) => digit === undefined)) return null

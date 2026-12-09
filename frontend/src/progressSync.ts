@@ -1,5 +1,6 @@
-import { saveProgress, saveSharedProgress, type SharedWork } from './api.js'
+import { saveProgress, saveSharedProgress, type Progress, type SharedProgressState, type SharedWork } from './api.js'
 import { db, type LocalProgress } from './db.js'
+import { AuthExpiredError, SharedProgressStaleError } from './errors.js'
 import type { ProgressPosition } from './utils/readerUtils.js'
 
 function payloadOf(progress: ProgressPosition): ProgressPosition {
@@ -11,11 +12,29 @@ function payloadOf(progress: ProgressPosition): ProgressPosition {
   }
 }
 
+/** The server takes chapterOffset and chapterProgress only as a pair; a lone one is dropped. */
+function anchorOf(progress: ProgressPosition): Pick<ProgressPosition, 'chapterOffset' | 'chapterProgress'> {
+  return progress.chapterOffset === undefined || progress.chapterProgress === undefined
+    ? {}
+    : { chapterOffset: progress.chapterOffset, chapterProgress: progress.chapterProgress }
+}
+
 function samePosition(a: ProgressPosition, b: ProgressPosition): boolean {
   return a.positionType === b.positionType
     && a.positionValue === b.positionValue
     && a.chapterOffset === b.chapterOffset
     && a.chapterProgress === b.chapterProgress
+}
+
+/** A shared work's canonical position, already mapped into this edition, as a reading position. */
+export function sharedToProgress(state: Extract<SharedProgressState, { kind: 'mapped' }>): Progress {
+  return {
+    positionType: 'chapter_index',
+    positionValue: state.positionValue,
+    ...(state.chapterProgress === null ? {} : { chapterProgress: state.chapterProgress }),
+    ...(state.chapterOffset === null || state.chapterOffset === undefined ? {} : { chapterOffset: state.chapterOffset }),
+    updatedAt: state.updatedAt ?? '',
+  }
 }
 
 /** The last position the server confirmed for this row; null when this device never learned it. */
@@ -59,14 +78,15 @@ export type UploadFailure = 'auth' | 'network'
 export type UploadResult = { status: 'saved' } | { status: 'failed'; reason: UploadFailure }
 
 function uploadFailureOf(error: unknown): UploadFailure {
-  return error instanceof Error && error.name === 'AuthExpiredError' ? 'auth' : 'network'
+  return error instanceof AuthExpiredError ? 'auth' : 'network'
 }
 
 // The returned promise never rejects. A failed save (offline, auth expired)
 // leaves the local row pending for the next merge.
 export function syncProgressBestEffort(bookId: string, progress: ProgressPosition, keepalive = false): Promise<UploadResult> {
   const payload = payloadOf(progress)
-  return Promise.resolve(keepalive ? saveProgress(bookId, payload, true) : saveProgress(bookId, payload))
+  const upload = { positionType: payload.positionType, positionValue: payload.positionValue, ...anchorOf(payload) }
+  return Promise.resolve(keepalive ? saveProgress(bookId, upload, true) : saveProgress(bookId, upload))
     .then(
       () => markProgressSynced(bookId, payload).catch(() => undefined).then((): UploadResult => ({ status: 'saved' })),
       (error: unknown): UploadResult => ({ status: 'failed', reason: uploadFailureOf(error) }),
@@ -133,8 +153,7 @@ export function syncSharedProgress(session: SharedSession, progress: ProgressPos
       const work = await saveSharedProgress(session.bookId, {
         positionType: 'chapter_index',
         positionValue: payload.positionValue,
-        ...(payload.chapterProgress === undefined ? {} : { chapterProgress: payload.chapterProgress }),
-        ...(payload.chapterOffset === undefined ? {} : { chapterOffset: payload.chapterOffset }),
+        ...anchorOf(payload),
         manifestVersion: session.manifestVersion,
         expectedRevision: session.revision,
         expectedWorkId: session.workId,
@@ -143,9 +162,9 @@ export function syncSharedProgress(session: SharedSession, progress: ProgressPos
       await markProgressSynced(session.bookId, payload).catch(() => undefined)
       return { status: 'saved', work }
     } catch (error) {
-      if (error instanceof Error && error.name === 'SharedProgressStaleError') {
+      if (error instanceof SharedProgressStaleError) {
         // No automatic retry: another device/source moved the canonical position.
-        const current = (error as Error & { current?: SharedWork | null }).current ?? null
+        const current = error.current
         session.blocked = 'stale'
         await markProgressRejected(session.bookId).catch(() => undefined)
         session.onStale?.(current)

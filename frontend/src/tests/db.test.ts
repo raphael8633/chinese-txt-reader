@@ -2,7 +2,10 @@ import 'fake-indexeddb/auto'
 import Dexie from 'dexie'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { db, RaphReaderDb } from '../db.js'
-import { localBookToBook, saveBookForOffline, syncOfflineWorkIds, toLocalBook } from '../offline.js'
+import {
+  GLOBAL_SETTINGS_KEY, localBookToBook, readBookContentChunks, saveBookForOffline, settingsToLocal, syncOfflineWorkIds, toLocalBook,
+} from '../offline.js'
+import { DEFAULT_SETTINGS } from '../utils/readerUtils.js'
 
 class RaphReaderDbV2 extends Dexie {
   constructor(name: string) {
@@ -98,6 +101,23 @@ describe('RaphReaderDb migrations', () => {
     })
   })
 
+  it('splits long text into 128 Ki-character chunks and reads them back in chunk order', async () => {
+    Object.defineProperty(navigator, 'serviceWorker', {
+      configurable: true,
+      value: { ready: Promise.resolve({} as ServiceWorkerRegistration) },
+    })
+    await db.open()
+    const text = `${'甲'.repeat(128 * 1024)}${'乙'.repeat(128 * 1024)}尾`
+    await saveBookForOffline({
+      id: 'book-long', title: '長篇', charCount: text.length, fileSize: text.length * 3, createdAt: '2026-05-13T00:00:00.000Z',
+    }, text)
+
+    const stored = await db.contentChunks.where('bookId').equals('book-long').toArray()
+    expect(stored.map(chunk => [chunk.chunkIndex, chunk.text.length]).sort((a, b) => a[0] - b[0]))
+      .toEqual([[0, 128 * 1024], [1, 128 * 1024], [2, 1]])
+    expect(await readBookContentChunks('book-long')).toBe(text)
+  })
+
   it('keeps the work id on an offline copy so the offline library groups editions by work', () => {
     const book = { id: 'web-a', title: '同名書', charCount: 0, fileSize: 0, createdAt: '2026-08-01T00:00:00Z',
       sourceType: 'web' as const, workId: 'w1' }
@@ -122,3 +142,16 @@ async function waitForStoredBook(bookId: string): Promise<void> {
   }
   throw new Error(`Timed out waiting for ${bookId}`)
 }
+
+describe('global settings row', () => {
+  afterEach(async () => {
+    db.close()
+    await Dexie.delete('raph-reader')
+  })
+
+  it('is stored under the __global__ key that existing installs already hold', async () => {
+    await db.open()
+    await db.settings.put(settingsToLocal({ ...DEFAULT_SETTINGS, fontSizePx: 21 }, GLOBAL_SETTINGS_KEY))
+    expect(await db.settings.get('__global__')).toMatchObject({ bookId: '__global__', fontSizePx: 21 })
+  })
+})

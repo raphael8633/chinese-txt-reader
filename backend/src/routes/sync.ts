@@ -1,6 +1,8 @@
 import { FastifyPluginAsync } from 'fastify'
 import type Database from 'better-sqlite3'
 import { authHook } from '../auth.js'
+import { isValidChapterAnchor } from '../utils/chapterAnchor.js'
+import { writeBookProgress } from '../services/sharedProgress.js'
 
 interface SyncPluginOptions {
   db: Database.Database
@@ -106,11 +108,8 @@ export const syncRoutes: FastifyPluginAsync<SyncPluginOptions> = async (app, opt
     }
 
     const hasAnchor = body.chapterOffset !== undefined || body.chapterProgress !== undefined
-    if (hasAnchor && (body.positionType !== 'chapter_index'
-      || !Number.isSafeInteger(body.positionValue) || body.positionValue < 0
-      || typeof body.chapterOffset !== 'number' || !Number.isSafeInteger(body.chapterOffset) || body.chapterOffset < 0
-      || typeof body.chapterProgress !== 'number' || !Number.isFinite(body.chapterProgress)
-      || body.chapterProgress < 0 || body.chapterProgress > 1)) {
+    if (!isValidChapterAnchor(body.chapterOffset, body.chapterProgress) || (hasAnchor && (body.positionType !== 'chapter_index'
+      || !Number.isSafeInteger(body.positionValue) || body.positionValue < 0))) {
       return reply.code(400).send({ error: 'chapterOffset and chapterProgress must be a valid chapter anchor' })
     }
 
@@ -123,16 +122,13 @@ export const syncRoutes: FastifyPluginAsync<SyncPluginOptions> = async (app, opt
       return reply.code(409).send({ error: 'Book is in a shared work; save through shared-progress' })
     }
 
-    db.prepare(
-      `INSERT INTO reading_progress (user_id, book_id, position_type, position_value, chapter_offset, chapter_progress, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?)
-       ON CONFLICT(user_id, book_id) DO UPDATE SET
-         position_type = excluded.position_type,
-         position_value = excluded.position_value,
-         chapter_offset = excluded.chapter_offset,
-         chapter_progress = excluded.chapter_progress,
-         updated_at = excluded.updated_at`,
-    ).run(userId, id, body.positionType, body.positionValue, body.chapterOffset ?? null, body.chapterProgress ?? null, now)
+    writeBookProgress(db, userId, id, {
+      positionType: body.positionType,
+      positionValue: body.positionValue,
+      chapterProgress: (body.chapterProgress ?? null) as number | null,
+      chapterOffset: (body.chapterOffset ?? null) as number | null,
+      updatedAt: now,
+    })
 
     return reply.code(200).send({ ok: true })
   })
@@ -140,8 +136,6 @@ export const syncRoutes: FastifyPluginAsync<SyncPluginOptions> = async (app, opt
   // GET /api/settings
   app.get('/api/settings', { preHandler: authHook }, async (req, reply) => {
     const userId = req.userId
-    const query = req.query as { bookId?: string }
-    const bookId = query.bookId
 
     const SELECT_COLS = `font_size_px, line_height, letter_spacing_px, text_color, background_color, reading_mode,
       toolbar_side, hard_wrap_mode, chinese_conversion, content_filters_json,
@@ -187,35 +181,6 @@ export const syncRoutes: FastifyPluginAsync<SyncPluginOptions> = async (app, opt
       }
     }
 
-    if (bookId) {
-      // Try book-specific first
-      const bookRow = db
-        .prepare(
-          `SELECT ${SELECT_COLS}
-           FROM reader_settings WHERE user_id = ? AND book_id = ?`,
-        )
-        .get(userId, bookId) as SettingsRow | undefined
-
-      if (bookRow) {
-        return reply.code(200).send(rowToSettings(bookRow))
-      }
-
-      // Fall back to global
-      const globalRow = db
-        .prepare(
-          `SELECT ${SELECT_COLS}
-           FROM reader_settings WHERE user_id = ? AND book_id = '__global__'`,
-        )
-        .get(userId) as SettingsRow | undefined
-
-      if (globalRow) {
-        return reply.code(200).send(rowToSettings(globalRow))
-      }
-
-      return reply.code(200).send(DEFAULT_SETTINGS)
-    }
-
-    // No bookId — return global
     const globalRow = db
       .prepare(
         `SELECT ${SELECT_COLS}
@@ -256,6 +221,11 @@ export const syncRoutes: FastifyPluginAsync<SyncPluginOptions> = async (app, opt
       justifyText?: unknown
       tapScrollPercent?: unknown
       tapScrollMode?: unknown
+    }
+
+    // Settings are global only; the row key is '__global__' (SQLite UNIQUE treats NULLs as distinct).
+    if (body.bookId !== null && body.bookId !== undefined) {
+      return reply.code(400).send({ error: 'bookId must be null: reader settings are global' })
     }
 
     if (typeof body.fontSizePx !== 'number') {
@@ -330,8 +300,6 @@ export const syncRoutes: FastifyPluginAsync<SyncPluginOptions> = async (app, opt
       }
     }
 
-    // bookId: null/undefined means global (stored as '__global__' to avoid SQLite NULL-UNIQUE quirk)
-    const bookId = body.bookId === null || body.bookId === undefined ? '__global__' : String(body.bookId)
     const userId = req.userId
 
     const toolbarSide = body.toolbarSide === 'left' ? 'left' : 'right'
@@ -386,7 +354,7 @@ export const syncRoutes: FastifyPluginAsync<SyncPluginOptions> = async (app, opt
          tap_scroll_percent = excluded.tap_scroll_percent,
          tap_scroll_mode = excluded.tap_scroll_mode`,
     ).run(
-      userId, bookId,
+      userId, '__global__',
       body.fontSizePx, body.lineHeight, body.letterSpacingPx, body.textColor, body.backgroundColor, body.readingMode,
       toolbarSide, hardWrapMode, chineseConversion, contentFiltersJson,
       paddingTop, paddingBottom, annotationMarginTop, annotationMarginBottom,

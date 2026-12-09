@@ -2,6 +2,9 @@ import { useEffect, useRef } from 'react'
 import type { Book, Chapter, ReaderSettings } from '../../api.js'
 import { PanelOverlay } from './PanelOverlay.js'
 
+// DESIGN.md currentChapter: emerald-600; the rest of the panel follows the reader theme.
+const CURRENT_CHAPTER_COLOR = '#059669'
+
 interface ChapterPanelProps {
   chapters: Chapter[]
   currentChapterIndex: number
@@ -55,7 +58,7 @@ export function ChapterPanel({
             type="button"
             className="flex w-full items-center border-b px-4 py-3 text-left text-sm hover:opacity-80"
             style={{
-              color: isCurrent ? '#16a34a' : settings.textColor,
+              color: isCurrent ? CURRENT_CHAPTER_COLOR : settings.textColor,
               backgroundColor: settings.backgroundColor,
             }}
             onClick={() => onJump(i, chapter.index)}

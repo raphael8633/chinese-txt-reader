@@ -98,6 +98,36 @@ export function mapAnchor(source: Chapter[], target: Chapter[], index: number, t
   return { kind: 'mapped' as const, positionValue: candidate.chapter_index }
 }
 
+/** A book's own per-book record (`reading_progress`). */
+export type BookPosition = { positionType: string; positionValue: number; chapterProgress: number | null;
+  chapterOffset: number | null; updatedAt: string }
+/** Insert or overwrite a book's per-book record; columns it does not name (page_index) are kept. */
+export function writeBookProgress(db: Database.Database, userId: string, bookId: string, position: BookPosition): void {
+  db.prepare(`INSERT INTO reading_progress (user_id,book_id,position_type,position_value,chapter_progress,chapter_offset,updated_at)
+    VALUES (@userId,@bookId,@positionType,@positionValue,@chapterProgress,@chapterOffset,@updatedAt)
+    ON CONFLICT(user_id,book_id) DO UPDATE SET position_type=excluded.position_type,position_value=excluded.position_value,
+    chapter_progress=excluded.chapter_progress,chapter_offset=excluded.chapter_offset,updated_at=excluded.updated_at`)
+    .run({...position,userId,bookId})
+}
+
+/** A work's canonical position, as one shared save or one adopted record writes it. */
+export type WorkAnchor = { bookId: string; manifestVersion: number; chapterIndex: number; chapterTitle: string;
+  chapterProgress: number | null; chapterOffset: number | null; updatedAt: string }
+/** Every whole-anchor write sets these columns and advances the revision; WHERE differs per caller. */
+const SET_ANCHOR = `anchor_book_id=@bookId,anchor_manifest_version=@manifestVersion,chapter_index=@chapterIndex,
+  chapter_title=@chapterTitle,chapter_progress=@chapterProgress,chapter_offset=@chapterOffset,revision=revision+1,updated_at=@updatedAt`
+/**
+ * A shared save, applied only while the work is still at `expectedRevision` and the
+ * anchor book still has `anchor.manifestVersion`. False when either has moved on.
+ */
+export function saveAnchorIfCurrent(db: Database.Database, userId: string, workId: string,
+  expectedRevision: number, anchor: WorkAnchor): boolean {
+  return db.prepare(`UPDATE reading_works SET ${SET_ANCHOR}
+    WHERE id=@workId AND user_id=@userId AND revision=@expectedRevision AND EXISTS
+      (SELECT 1 FROM books WHERE id=@bookId AND user_id=@userId AND manifest_version=@manifestVersion)`)
+    .run({...anchor,workId,userId,expectedRevision}).changes === 1
+}
+
 /**
  * A book's own per-book record (`reading_progress`), valid only when it names a chapter
  * of the book's current manifest. Read only when the book joins a work.
@@ -124,9 +154,9 @@ function adoptJoining(db: Database.Database, userId: string, workId: string, boo
   const work = db.prepare('SELECT anchor_book_id,updated_at FROM reading_works WHERE id=? AND user_id=?')
     .get(workId,userId) as { anchor_book_id: string | null; updated_at: string | null }
   if (work.anchor_book_id && (work.updated_at ?? '') >= saved.updatedAt) return
-  db.prepare(`UPDATE reading_works SET anchor_book_id=?,anchor_manifest_version=?,chapter_index=?,chapter_title=?,
-    chapter_progress=?,chapter_offset=?,revision=revision+1,updated_at=? WHERE id=? AND user_id=?`)
-    .run(bookId,saved.manifestVersion,saved.positionValue,saved.title,saved.chapterProgress,saved.chapterOffset,saved.updatedAt,workId,userId)
+  const anchor: WorkAnchor = {bookId,manifestVersion:saved.manifestVersion,chapterIndex:saved.positionValue,chapterTitle:saved.title,
+    chapterProgress:saved.chapterProgress,chapterOffset:saved.chapterOffset,updatedAt:saved.updatedAt}
+  db.prepare(`UPDATE reading_works SET ${SET_ANCHOR} WHERE id=@workId AND user_id=@userId`).run({...anchor,workId,userId})
 }
 export function readWork(db: Database.Database, userId: string, bookId: string): Work | undefined {
   return db.prepare(`SELECT w.* FROM reading_works w JOIN reading_work_members m ON m.work_id=w.id AND m.user_id=w.user_id
@@ -252,11 +282,9 @@ export function prepareMerge(db: Database.Database, userId: string, bookId: stri
   if (!source?.anchor_book_id) return
   const resolved = resolveAnchor(db,userId,source,bookId,cache)
   if (resolved.kind === 'mapped') {
-    db.prepare(`INSERT INTO reading_progress (user_id,book_id,position_type,position_value,chapter_progress,chapter_offset,updated_at)
-      VALUES (?,?,'chapter_index',?,?,?,?) ON CONFLICT(user_id,book_id) DO UPDATE SET position_type=excluded.position_type,
-      position_value=excluded.position_value,chapter_progress=excluded.chapter_progress,chapter_offset=excluded.chapter_offset,updated_at=excluded.updated_at`)
-      .run(userId,bookId,resolved.positionValue,source.chapter_progress,bookId === source.anchor_book_id ? source.chapter_offset : null,
-        source.updated_at ?? new Date().toISOString())
+    writeBookProgress(db,userId,bookId,{positionType:'chapter_index',positionValue:resolved.positionValue,
+      chapterProgress:source.chapter_progress,chapterOffset:bookId === source.anchor_book_id ? source.chapter_offset : null,
+      updatedAt:source.updated_at ?? new Date().toISOString()})
   }
   if (source.anchor_book_id !== bookId) return
   const leaving = chapters(db,userId,bookId,cache)
@@ -287,9 +315,6 @@ export function releaseWork(db: Database.Database, userId: string, work: Work, e
   if (anchor && anchor.manifest_version === work.anchor_manifest_version) {
     const original = chapters(db,userId,work.anchor_book_id!,cache)
     const members = db.prepare('SELECT book_id FROM reading_work_members WHERE user_id=? AND work_id=?').all(userId,work.id) as {book_id:string}[]
-    const snapshot = db.prepare(`INSERT INTO reading_progress (user_id,book_id,position_type,position_value,chapter_progress,chapter_offset,updated_at)
-      VALUES (?,?,'chapter_index',?,?,?,?) ON CONFLICT(user_id,book_id) DO UPDATE SET position_type=excluded.position_type,
-      position_value=excluded.position_value,chapter_progress=excluded.chapter_progress,chapter_offset=excluded.chapter_offset,updated_at=excluded.updated_at`)
     for (const { book_id: bookId } of members) {
       if (bookId === except) continue
       const sameBook = bookId === work.anchor_book_id
@@ -300,7 +325,8 @@ export function releaseWork(db: Database.Database, userId: string, work: Work, e
           return mapped.kind === 'mapped' ? mapped.positionValue : null
         })()
       if (position === null) continue
-      snapshot.run(userId,bookId,position,work.chapter_progress,sameBook ? work.chapter_offset : null,work.updated_at ?? new Date().toISOString())
+      writeBookProgress(db,userId,bookId,{positionType:'chapter_index',positionValue:position,chapterProgress:work.chapter_progress,
+        chapterOffset:sameBook ? work.chapter_offset : null,updatedAt:work.updated_at ?? new Date().toISOString()})
     }
   }
   db.prepare('DELETE FROM reading_works WHERE id=? AND user_id=?').run(work.id,userId)
@@ -340,19 +366,38 @@ export function projectWork(db: Database.Database, userId: string, work: Work, b
   return {workId:work.id,preferredBookId:work.preferred_book_id,supplementBookId:work.supplement_book_id,members,revision:work.revision,sharedProgress}
 }
 
-/** Run inside the same transaction as manifest replacement. Never use ordinal fallback. */
+/**
+ * Where chapter `index` of a same-source manifest sits in its replacement: by chapter
+ * key, else by URL, each only when unique in both manifests. URLs compare in their
+ * `normalizeUrl` form; an empty form skips URL matching. The URL step runs only after
+ * the key step fails, so a throwing normalizer is never called for a key match.
+ */
+export function matchChapterIdentity(previous: Chapter[], next: Chapter[], index: number,
+  normalizeUrl: (url: string) => string = url => url): { chapter: Chapter; matchedBy: 'chapter_key' | 'source_url' } | null {
+  const old = previous.find(c => c.chapter_index === index)
+  if (!old) return null
+  const key = old.chapter_key
+  if (key) {
+    const oldCount = previous.filter(c => c.chapter_key === key).length
+    const byKey = next.filter(c => c.chapter_key === key)
+    if (oldCount === 1 && byKey.length === 1) return { chapter: byKey[0], matchedBy: 'chapter_key' }
+  }
+  const url = normalizeUrl(old.url)
+  if (!url) return null
+  const oldCount = previous.filter(c => normalizeUrl(c.url) === url).length
+  const byUrl = next.filter(c => normalizeUrl(c.url) === url)
+  return oldCount === 1 && byUrl.length === 1 ? { chapter: byUrl[0], matchedBy: 'source_url' } : null
+}
+
+/**
+ * Run inside the same transaction as manifest replacement. Never use ordinal fallback.
+ * URLs compare raw (per-book progress compares them fragment-free).
+ */
 export function remapSharedManifest(db: Database.Database, userId: string, bookId: string,
   previous: Chapter[], next: Chapter[], nextVersion: number): void {
   const work = readWork(db,userId,bookId)
   if (!work || work.anchor_book_id !== bookId || work.chapter_index === null) return
-  const old = previous.find(c => c.chapter_index === work.chapter_index)
-  const key = old?.chapter_key
-  const byKey = key && previous.filter(c => c.chapter_key === key).length === 1
-    ? next.filter(c => c.chapter_key === key) : []
-  const url = old?.url
-  const byUrl = url && previous.filter(c => c.url === url).length === 1
-    ? next.filter(c => c.url === url) : []
-  const matched = byKey.length === 1 ? byKey[0] : byUrl.length === 1 ? byUrl[0] : null
+  const matched = matchChapterIdentity(previous,next,work.chapter_index)?.chapter ?? null
   // Stale saves must 409 even if the index did not change. On uncertainty retain
   // the historical version/title/index (now explicitly unmapped).
   db.prepare(`UPDATE reading_works SET anchor_manifest_version=?,chapter_index=?,chapter_title=?,

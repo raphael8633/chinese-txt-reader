@@ -24,7 +24,9 @@ export function PanelOverlay({ onClose, title, children, style, 'data-testid': t
       ) ?? [],
     )
     const target = candidates.find(el => el.getAttribute('aria-label') !== '關閉') ?? candidates[0]
-    target?.focus()
+    // Children's mount effects run first (ChapterPanel scrolls to the current
+    // chapter); WebKit would scroll a focused off-screen button back into view.
+    target?.focus({ preventScroll: true })
     return () => previousFocusRef.current?.focus?.()
   }, [])
 
@@ -49,7 +51,7 @@ export function PanelOverlay({ onClose, title, children, style, 'data-testid': t
     >
       <div
         ref={panelRef}
-        className="flex h-full flex-col md:h-auto md:max-h-[80vh] md:w-full md:max-w-md md:rounded-xl md:shadow-2xl"
+        className="flex h-full flex-col md:h-auto md:max-h-[80vh] md:w-full md:max-w-md md:rounded-lg md:shadow-xl"
         style={style}
         data-testid={testId}
       >

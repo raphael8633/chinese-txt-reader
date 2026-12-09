@@ -1,5 +1,5 @@
-import { decodeHtmlEntities, getFirstAttr, resolveUrl, stripTags } from './htmlUtils.js'
-import type { WebSourceSearchHit } from './types.js'
+import { decodeHtmlEntities } from '../../utils/htmlEntities.js'
+import { FALLBACK_BOOK_TITLE, type WebSourceSearchHit } from './types.js'
 
 const SCRIPT_PATTERN = /<script\b[\s\S]*?<\/script>/gi
 const STYLE_PATTERN = /<style\b[\s\S]*?<\/style>/gi
@@ -12,7 +12,7 @@ export type ElementSelector = {
   /** `tag` matches the element by name alone — no attribute condition. */
   by?: 'id' | 'class' | 'class-exact' | 'attr' | 'tag'
   /**
-   * For `class`, matched as a whole word; for `id`/`class-exact`, matched exactly; for
+   * For `class`, matched as one whitespace-delimited token; for `id`/`class-exact`, matched exactly; for
    * `attr`, as a substring. A RegExp is inlined un-escaped, for values that are
    * themselves patterns (site-b's `text-indent\s*:\s*2em`) — its groups must be
    * non-capturing, since the open-tag pattern's own groups are positional.
@@ -33,6 +33,28 @@ export function stripScriptsAndStyles(html: string): string {
   return html.replace(SCRIPT_PATTERN, '').replace(STYLE_PATTERN, '')
 }
 
+export function stripTags(html: string): string {
+  return decodeHtmlEntities(stripScriptsAndStyles(html).replace(/<[^>]+>/g, ''))
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
+export function getFirstAttr(html: string, attrName: string): string | null {
+  const pattern = new RegExp(`${attrName}\\s*=\\s*(?:"([^"]+)"|'([^']+)'|([^\\s>]+))`, 'i')
+  const match = pattern.exec(html)
+  return match?.[1] ?? match?.[2] ?? match?.[3] ?? null
+}
+
+export function resolveUrl(baseUrl: string, href: string): string {
+  return new URL(href, baseUrl).toString()
+}
+
+export function percentEncodeBytes(bytes: Buffer): string {
+  return Array.from(bytes)
+    .map((byte) => `%${byte.toString(16).padStart(2, '0').toUpperCase()}`)
+    .join('')
+}
+
 /**
  * Builds the open-tag matcher for a selector. Attribute values tolerate spaces around `=`
  * and either quote style, because site-a renders `class = "content"` on some pages.
@@ -48,14 +70,16 @@ function openTagPattern(selector: ElementSelector): RegExp {
   const value = selector.value instanceof RegExp
     ? selector.value.source
     : escapeRegExp(selector.value ?? '')
-  // `id`/`class-exact` pin the whole attribute value; `class` matches one whole word in
-  // it; `attr` matches anywhere in it. `fill` is what may surround the value.
+  // `id`/`class-exact` pin the whole attribute value; `class` matches one whitespace-
+  // delimited token of it, so `title` never accepts `novel-item-title` (`\b` treats `-`
+  // as a boundary); `attr` matches anywhere in it. `fill` is what may surround the value.
   const body = (fill: string): string => {
     if (by === 'id' || by === 'class-exact') return value
-    return by === 'class' ? `${fill}\\b${value}\\b${fill}` : `${fill}${value}${fill}`
+    return by === 'class' ? `(?:${fill}\\s)?${value}(?:\\s${fill})?` : `${fill}${value}${fill}`
   }
   const values = [`"${body('[^"]*')}"`, `'${body("[^']*")}'`]
-  if (selector.unquoted) values.push(body('[^\\s>]*'))
+  // An unquoted value is a single token, so `class` pins it whole like `class-exact`.
+  if (selector.unquoted) values.push(by === 'class' ? `${value}(?=[\\s/>])` : body('[^\\s>]*'))
   return new RegExp(`<(${tags})\\b[^>]*${attr}\\s*=\\s*(?:${values.join('|')})[^>]*>`, 'i')
 }
 
@@ -158,7 +182,7 @@ export function stripTitle(raw: string, strips: RegExp[]): string {
   for (const strip of strips) {
     title = title.replace(cloneGlobal(strip), '')
   }
-  return title.trim() || '線上書源'
+  return title.trim() || FALLBACK_BOOK_TITLE
 }
 
 export type SearchHitOptions = {
@@ -248,5 +272,3 @@ export function splitParagraphs(
   }
   return cleanText(html, extraStrips).split('\n').filter(Boolean)
 }
-
-export { decodeHtmlEntities, getFirstAttr, resolveUrl, stripTags }

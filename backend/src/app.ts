@@ -1,29 +1,24 @@
-import Fastify, { FastifyInstance } from 'fastify'
+import Fastify, { FastifyBaseLogger, FastifyInstance } from 'fastify'
 import multipart from '@fastify/multipart'
+import fastifyStatic from '@fastify/static'
 import type Database from 'better-sqlite3'
 import { authHook } from './auth.js'
-import { SafeFetchService } from './services/fetch/SafeFetchService.js'
+import { loggerHooks, serializeError } from './logging.js'
+import { HostRateLimiter, SafeFetchService } from './services/fetch/SafeFetchService.js'
 import { WebSourceService } from './services/web-source/WebSourceService.js'
 import { createWebSourceProviders } from './services/web-source/providerRegistry.js'
+import type { WebSourceRouteService } from './routes/webSources.js'
 
-type WebSourceAppService =
-  Pick<WebSourceService, 'createFromChapterListUrl'>
-  & Partial<Pick<
-    WebSourceService,
-    | 'readBookText'
-    | 'readChapterWindow'
-    | 'refreshFromSource'
-    | 'search'
-    | 'listProviders'
-    | 'previewChapterListUrl'
-    | 'previewSupplements'
-    | 'applySupplements'
-    | 'undoSupplements'
-  >>
+/** The web source service the app's routes call. */
+export type WebSourceAppService = WebSourceRouteService & Pick<WebSourceService, 'readBookText'>
 
 interface BuildAppOptions {
   fileSizeLimit?: number
   webSourceService?: WebSourceAppService
+  /** Built frontend (frontend/dist); when set, served at / with an SPA fallback to index.html. */
+  staticDir?: string
+  /** Log destination at the production level, for tests; production logs to stdout. */
+  logStream?: { write(line: string): void }
 }
 
 export function buildApp(
@@ -33,8 +28,16 @@ export function buildApp(
 ): FastifyInstance {
   const fileSizeLimit = options?.fileSizeLimit ?? 20 * 1024 * 1024
 
+  const logToStdout = process.env.NODE_ENV === 'production'
   const app = Fastify({
-    logger: process.env.NODE_ENV === 'production' ? { level: 'warn' } : false,
+    logger: logToStdout || options?.logStream
+      ? {
+        level: 'warn',
+        serializers: { err: serializeError },
+        hooks: loggerHooks,
+        ...(options?.logStream ? { stream: options.logStream } : {}),
+      }
+      : false,
   })
 
   app.register(multipart, {
@@ -49,7 +52,7 @@ export function buildApp(
     return { userId: req.userId }
   })
 
-  const webSourceService = options?.webSourceService ?? (db ? createWebSourceService(db) : null)
+  const webSourceService = options?.webSourceService ?? (db ? createWebSourceService(db, app.log) : null)
 
   if (db) {
     app.register(async (instance) => {
@@ -67,9 +70,7 @@ export function buildApp(
         await instance.register(booksRoutes, {
           db,
           uploadsDir,
-          webSourceService: webSourceService?.readBookText
-            ? { readBookText: (userId, bookId) => webSourceService.readBookText!(userId, bookId) }
-            : undefined,
+          webSourceService: webSourceService ?? undefined,
         })
       },
     )
@@ -82,15 +83,50 @@ export function buildApp(
     })
   }
 
+  if (options?.staticDir) {
+    registerFrontend(app, options.staticDir)
+  }
+
   return app
 }
 
-function createWebSourceService(db: Database.Database): WebSourceService {
+// PWA updates rely on revalidation: every file is no-cache, the service worker
+// detects new hashes. Missing /assets/* stay 404 so the precache never stores
+// index.html as a script; unknown /api/* stay JSON 404.
+function registerFrontend(app: FastifyInstance, staticDir: string): void {
+  app.register(fastifyStatic, {
+    root: staticDir,
+    prefix: '/',
+    cacheControl: false,
+    setHeaders: (res) => { res.header('Cache-Control', 'no-cache') },
+  })
+  app.setNotFoundHandler((req, reply) => {
+    const path = req.url.split('?')[0]
+    const spaRoute = (req.method === 'GET' || req.method === 'HEAD')
+      && !path.startsWith('/api/') && !path.startsWith('/assets/')
+    if (spaRoute) {
+      reply.header('Cache-Control', 'no-cache')
+      return reply.sendFile('index.html')
+    }
+    return reply.code(404).send({ error: 'Not Found' })
+  })
+}
+
+function createWebSourceService(db: Database.Database, log: FastifyBaseLogger): WebSourceService {
   const safeFetch = new SafeFetchService()
+  // Production logs at warn, so this line is the only record of a source host
+  // drawing a 429 and how far its pace was slowed.
+  const rateLimiter = new HostRateLimiter({
+    onPenalty: ({ host, cooldownMs, intervalMs, retryAfterMs }) => {
+      log.warn({ host, cooldownMs, intervalMs, retryAfterMs }, 'Web source host rate limited')
+    },
+  })
   const service = new WebSourceService({
     db,
     fetchConcurrency: Number(process.env.RAPH_READER_WEB_SOURCE_FETCH_CONCURRENCY ?? '4'),
     providers: createWebSourceProviders(safeFetch),
+    rateLimiter,
+    logger: log,
   })
   // Web books created before provider_id existed resolve their provider by URL on
   // every read; fill the column once at startup so the fallback stays cold.

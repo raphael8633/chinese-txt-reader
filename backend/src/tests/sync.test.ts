@@ -106,6 +106,26 @@ describe('Sync API', () => {
       expect(jumped.json().chapterProgress).toBeUndefined()
     })
 
+    it('upserts one per-book row in place: every position column replaced, page_index and id kept', async () => {
+      const row = () => db.prepare(`SELECT id, user_id, book_id, position_type, position_value, chapter_offset, chapter_progress,
+        page_index, updated_at FROM reading_progress WHERE user_id = 'dev-user' AND book_id = 'b1'`).get() as Record<string, unknown>
+      const iso = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/
+      await app.inject({ method: 'POST', url: '/api/books/b1/progress',
+        payload: { positionType: 'chapter_index', positionValue: 3, chapterOffset: 77, chapterProgress: 0.125 } })
+      const inserted = row()
+      expect(inserted).toMatchObject({ user_id: 'dev-user', book_id: 'b1', position_type: 'chapter_index', position_value: 3,
+        chapter_offset: 77, chapter_progress: 0.125, page_index: null })
+      expect(inserted.updated_at).toMatch(iso)
+      db.prepare(`UPDATE reading_progress SET page_index = 9, updated_at = '2000-01-01' WHERE book_id = 'b1'`).run()
+      await app.inject({ method: 'POST', url: '/api/books/b1/progress',
+        payload: { positionType: 'paragraph_index', positionValue: 42 } })
+      const updated = row()
+      expect(updated).toMatchObject({ id: inserted.id, position_type: 'paragraph_index', position_value: 42,
+        chapter_offset: null, chapter_progress: null, page_index: 9 })
+      expect(updated.updated_at).toMatch(iso)
+      expect(db.prepare('SELECT COUNT(*) n FROM reading_progress').get()).toEqual({ n: 1 })
+    })
+
     it('includes chapter detail in the library progress fallback', async () => {
       db.prepare(`INSERT INTO books (id, user_id, title, original_filename, file_size, char_count, paragraph_count, created_at, updated_at)
         VALUES ('b1', 'dev-user', '書', 'book.txt', 0, 0, 1, '2026-01-01', '2026-01-01')`).run()
@@ -223,8 +243,7 @@ describe('Sync API', () => {
       expect(res.json().chineseConversion).toBe('none')
     })
 
-    it('GET /api/settings?bookId=b1 with no book override falls back to global', async () => {
-      // Save global settings first
+    it('GET /api/settings ignores a bookId query and returns the global row', async () => {
       await app.inject({
         method: 'POST',
         url: '/api/settings',
@@ -239,30 +258,19 @@ describe('Sync API', () => {
         },
         headers: { 'content-type': 'application/json' },
       })
+      // A legacy per-book row (written before settings became global-only) is never read.
+      db.prepare(
+        `INSERT INTO reader_settings (user_id, book_id, font_size_px, line_height, letter_spacing_px, text_color, background_color, reading_mode)
+         VALUES ('dev-user', 'b1', 30, 2.0, 1, '#222222', '#ffffff', 'scroll')`,
+      ).run()
 
       const res = await app.inject({ method: 'GET', url: '/api/settings?bookId=b1' })
       expect(res.statusCode).toBe(200)
       expect(res.json().fontSizePx).toBe(22)
     })
 
-    it('POST with bookId=b1 then GET?bookId=b1 returns book-specific fontSizePx: 30', async () => {
-      // Save global
-      await app.inject({
-        method: 'POST',
-        url: '/api/settings',
-        payload: {
-          bookId: null,
-          fontSizePx: 22,
-          lineHeight: 2.0,
-          letterSpacingPx: 1,
-          textColor: '#222222',
-          backgroundColor: '#ffffff',
-          readingMode: 'scroll',
-        },
-        headers: { 'content-type': 'application/json' },
-      })
-      // Save book-specific
-      await app.inject({
+    it('POST with a non-null bookId → 400 and writes nothing', async () => {
+      const res = await app.inject({
         method: 'POST',
         url: '/api/settings',
         payload: {
@@ -276,10 +284,29 @@ describe('Sync API', () => {
         },
         headers: { 'content-type': 'application/json' },
       })
+      expect(res.statusCode).toBe(400)
+      expect(db.prepare('SELECT COUNT(*) AS n FROM reader_settings').get()).toEqual({ n: 0 })
+    })
 
-      const res = await app.inject({ method: 'GET', url: '/api/settings?bookId=b1' })
-      expect(res.statusCode).toBe(200)
-      expect(res.json().fontSizePx).toBe(30)
+    it('keeps one settings row per user under the __global__ key', async () => {
+      const base = {
+        bookId: null,
+        fontSizePx: 22,
+        lineHeight: 2.0,
+        letterSpacingPx: 1,
+        textColor: '#222222',
+        backgroundColor: '#ffffff',
+        readingMode: 'scroll',
+      }
+      for (const fontSizePx of [22, 24]) {
+        await app.inject({
+          method: 'POST', url: '/api/settings',
+          payload: { ...base, fontSizePx },
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      expect(db.prepare('SELECT user_id, book_id, font_size_px FROM reader_settings').all())
+        .toEqual([{ user_id: 'dev-user', book_id: '__global__', font_size_px: 24 }])
     })
 
     it('POST with invalid toolbarSide → 400', async () => {

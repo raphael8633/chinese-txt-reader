@@ -1,7 +1,8 @@
 import type { FastifyPluginAsync } from 'fastify'
 import type Database from 'better-sqlite3'
 import { authHook } from '../auth.js'
-import { chapters, projectWork, readWork, reconcileWorks, type ManifestCache } from '../services/sharedProgress.js'
+import { chapters, projectWork, readWork, reconcileWorks, saveAnchorIfCurrent, type ManifestCache } from '../services/sharedProgress.js'
+import { isValidChapterAnchor } from '../utils/chapterAnchor.js'
 
 export const sharedProgressRoutes: FastifyPluginAsync<{db:Database.Database}> = async (app,{db}) => {
   const state = (userId:string,id:string,cache?:ManifestCache) => {
@@ -55,23 +56,18 @@ export const sharedProgressRoutes: FastifyPluginAsync<{db:Database.Database}> = 
     }
     if (body.positionType !== 'chapter_index' || !Number.isSafeInteger(body.positionValue)
       || (body.positionValue as number) < 0 || !Number.isSafeInteger(body.manifestVersion)
-      || (body.chapterProgress !== undefined && (typeof body.chapterProgress !== 'number'
-        || !Number.isFinite(body.chapterProgress) || body.chapterProgress < 0 || body.chapterProgress > 1))
-      || (body.chapterOffset !== undefined && (!Number.isSafeInteger(body.chapterOffset) || (body.chapterOffset as number) < 0))) {
+      || !isValidChapterAnchor(body.chapterOffset, body.chapterProgress)) {
       return reply.code(400).send({error:'Invalid position'})
     }
     if (book.manifest_version !== body.manifestVersion) return reply.code(409).send({error:'Stale manifest',current:state(req.userId,id)})
     // POST is a deliberate read on this source; it also resolves an unmapped position.
     const chapter = chapters(db,req.userId,id).find(c => c.chapter_index === body.positionValue)
     if (!chapter) return reply.code(400).send({error:'Chapter not in full manifest'})
-    const now = new Date().toISOString()
-    const changed = db.prepare(`UPDATE reading_works SET anchor_book_id=?,anchor_manifest_version=?,
-      chapter_index=?,chapter_title=?,chapter_progress=?,chapter_offset=?,revision=revision+1,updated_at=?
-      WHERE id=? AND user_id=? AND revision=? AND EXISTS
-        (SELECT 1 FROM books WHERE id=? AND user_id=? AND manifest_version=?)`).run(
-      id,body.manifestVersion,body.positionValue,chapter.title,body.chapterProgress ?? null,body.chapterOffset ?? null,now,
-      work.id,req.userId,body.expectedRevision,id,req.userId,body.manifestVersion)
-    if (changed.changes !== 1) return reply.code(409).send({error:'Stale position',current:state(req.userId,id)})
+    const saved = saveAnchorIfCurrent(db,req.userId,work.id,body.expectedRevision as number,{bookId:id,
+      manifestVersion:body.manifestVersion as number,chapterIndex:body.positionValue as number,chapterTitle:chapter.title,
+      chapterProgress:(body.chapterProgress ?? null) as number|null,chapterOffset:(body.chapterOffset ?? null) as number|null,
+      updatedAt:new Date().toISOString()})
+    if (!saved) return reply.code(409).send({error:'Stale position',current:state(req.userId,id)})
     return state(req.userId,id)
   })
 }

@@ -1,12 +1,9 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { lookup as dnsLookup } from 'node:dns/promises'
-import { createWriteStream } from 'node:fs'
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
 import http from 'node:http'
 import https from 'node:https'
 import net from 'node:net'
+import { Writable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import iconv from 'iconv-lite'
 
@@ -44,7 +41,6 @@ export type SafeFetchOptions = {
   maxBytes?: number
   maxRedirects?: number
   encoding?: string
-  userId?: string
   method?: 'POST'
   body?: string
   headers?: Record<string, string>
@@ -63,7 +59,6 @@ export type SafeFetchBufferOptions = {
   maxBytes?: number
   maxRedirects?: number
   contentTypes: string[]
-  userId?: string
 }
 
 export type SafeFetchBufferResult = {
@@ -141,40 +136,301 @@ export type FetchBudgetUsage = {
   exhaustedReason: FetchBudgetLimitReason | null
 }
 
-/** Paces requests per host so a burst of provider fetches cannot hammer one site. */
+export function hostRateLimitedMessage(retryAfterMs: number): string {
+  return `來源站暫時限流，約 ${Math.max(1, Math.ceil(retryAfterMs / 1000))} 秒後可再試`
+}
+
+/** Thrown instead of sending a request while the host is in a 429 cooldown. */
+export class HostCoolingDownError extends Error {
+  readonly host: string
+  readonly retryAfterMs: number
+
+  constructor(host: string, retryAfterMs: number) {
+    super(hostRateLimitedMessage(retryAfterMs))
+    this.name = 'HostCoolingDownError'
+    this.host = host
+    this.retryAfterMs = retryAfterMs
+  }
+}
+
+export type HostPenaltyInfo = {
+  host: string
+  cooldownMs: number
+  intervalMs: number
+  retryAfterMs: number | null
+}
+
+/** A host's own pacing, declared by the provider that owns it. */
+export type HostPacingConfig = {
+  /** Base interval between requests; replaces the global 1000 / ratePerSecond. */
+  intervalMs?: number
+  /** Burst while the host is not penalized; replaces the global burst. */
+  burst?: number
+  /**
+   * A second, long-window token bucket for hosts that also count requests over
+   * minutes. Background requests leave `backgroundReserve` tokens for interactive ones.
+   */
+  quota?: { capacity: number; refillPerSecond: number; backgroundReserve?: number }
+}
+
+export type HostAcquireOptions = { background?: boolean }
+
+type HostState = {
+  tokens: number
+  quotaTokens: number
+  updatedAt: number
+  intervalMs: number
+  penalized: boolean
+  floorIntervalMs: number
+  floorSetAt: number
+  cooldownUntil: number
+  consecutivePenalties: number
+  successStreak: number
+}
+
+const SUCCESSES_PER_SPEEDUP = 30
+const SPEEDUP_FACTOR = 0.9
+const SLOWDOWN_FACTOR = 1.6
+const FLOOR_FACTOR = 1.25
+const FLOOR_TTL_MS = 30 * 60_000
+
+/**
+ * Paces requests per host and adapts to the host's rate limit. A 429 puts the whole
+ * host into a cooldown (requests fail fast with HostCoolingDownError rather than
+ * sleeping) and slows its pace; a run of successes speeds it back up, but not below
+ * a floor just above the pace that drew the 429 while that floor is fresh, and never
+ * below the host's base interval. A host may also declare a long-window quota bucket
+ * that every request draws from alongside the interval bucket.
+ */
 export class HostRateLimiter {
-  private readonly ratePerSecond: number
+  private readonly baseIntervalMs: number
   private readonly burst: number
+  private readonly fallbackCooldownMs: number
+  private readonly maxCooldownMs: number
+  private readonly maxIntervalMs: number
   private readonly now: () => number
   private readonly sleep: (delayMs: number) => Promise<void>
-  private readonly buckets = new Map<string, { tokens: number; updatedAt: number }>()
+  private readonly onPenalty: ((info: HostPenaltyInfo) => void) | null
+  private readonly hosts = new Map<string, HostState>()
+  private readonly hostConfigs = new Map<string, HostPacingConfig>()
 
   constructor(options?: {
     ratePerSecond?: number
     burst?: number
     now?: () => number
     sleep?: (delayMs: number) => Promise<void>
+    fallbackCooldownMs?: number
+    maxCooldownMs?: number
+    maxIntervalMs?: number
+    onPenalty?: (info: HostPenaltyInfo) => void
   }) {
-    this.ratePerSecond = options?.ratePerSecond ?? 2
+    this.baseIntervalMs = 1000 / (options?.ratePerSecond ?? 2)
     this.burst = options?.burst ?? 4
+    this.fallbackCooldownMs = options?.fallbackCooldownMs ?? 15_000
+    this.maxCooldownMs = options?.maxCooldownMs ?? 300_000
+    this.maxIntervalMs = options?.maxIntervalMs ?? 8_000
     this.now = options?.now ?? (() => Date.now())
     this.sleep = options?.sleep ?? ((delayMs) => new Promise((resolve) => setTimeout(resolve, delayMs)))
+    this.onPenalty = options?.onPenalty ?? null
   }
 
-  // Reserve-then-wait: the token is taken synchronously so concurrent callers
-  // each compute a distinct wait instead of waking together on a shared timer.
-  async acquire(host: string): Promise<void> {
+  /** Declares a host's own pacing; call before the host's first request. */
+  configureHost(host: string, config: HostPacingConfig): void {
+    const positive = (value: number | undefined) => value === undefined || (Number.isFinite(value) && value > 0)
+    const reserve = config.quota?.backgroundReserve ?? 0
+    if (
+      !positive(config.intervalMs) || !positive(config.burst)
+      || !positive(config.quota?.capacity) || !positive(config.quota?.refillPerSecond)
+      || !(reserve >= 0 && reserve < (config.quota?.capacity ?? Infinity))
+    ) {
+      throw new Error(`Invalid pacing config for ${host}`)
+    }
     const key = host.toLowerCase()
-    const at = this.now()
-    const bucket = this.buckets.get(key) ?? { tokens: this.burst, updatedAt: at }
-    const elapsedMs = Math.max(0, at - bucket.updatedAt)
-    bucket.tokens = Math.min(this.burst, bucket.tokens + (elapsedMs / 1000) * this.ratePerSecond)
-    bucket.updatedAt = at
-    bucket.tokens -= 1
-    this.buckets.set(key, bucket)
-    if (bucket.tokens >= 0) return
-    await this.sleep(Math.ceil((-bucket.tokens / this.ratePerSecond) * 1000))
+    this.hostConfigs.set(key, config)
+    const state = this.hosts.get(key)
+    if (!state) return
+    if (!state.penalized) state.intervalMs = this.baseIntervalFor(key)
+    state.tokens = Math.min(state.tokens, this.burstFor(key, state))
+    state.quotaTokens = config.quota?.capacity ?? 0
   }
+
+  // Reserve-then-wait: the tokens are taken synchronously so concurrent callers
+  // each compute a distinct wait instead of waking together on a shared timer.
+  async acquire(host: string, options?: HostAcquireOptions): Promise<void> {
+    const key = host.toLowerCase()
+    this.throwIfCoolingDown(key)
+    const state = this.stateFor(key)
+    this.refill(key, state)
+    state.tokens -= 1
+    const intervalWaitMs = state.tokens >= 0 ? 0 : Math.ceil(-state.tokens * state.intervalMs)
+    let quotaWaitMs = 0
+    const quota = this.hostConfigs.get(key)?.quota
+    if (quota) {
+      state.quotaTokens -= 1
+      quotaWaitMs = quotaShortfallMs(
+        state.quotaTokens,
+        quota,
+        this.quotaRefillPerSecond(key, state, quota),
+        options?.background === true,
+      )
+    }
+    const waitMs = Math.max(intervalWaitMs, quotaWaitMs)
+    if (waitMs <= 0) return
+    await this.sleep(waitMs)
+    // A 429 may have landed while this caller waited for its slot.
+    this.throwIfCoolingDown(key)
+  }
+
+  /**
+   * How long a background request would wait on the quota reserve right now, without
+   * taking a token: lets a caller wait for the reserve before it occupies a host lane.
+   */
+  backgroundDelayMs(host: string): number {
+    const key = host.toLowerCase()
+    const quota = this.hostConfigs.get(key)?.quota
+    if (!quota) return 0
+    const state = this.stateFor(key)
+    this.refill(key, state)
+    return quotaShortfallMs(state.quotaTokens - 1, quota, this.quotaRefillPerSecond(key, state, quota), true)
+  }
+
+  /** Starts (or extends) a host cooldown after a 429; returns the cooldown left in ms. */
+  penalize(host: string, retryAfterMs: number | null): number {
+    const key = host.toLowerCase()
+    const state = this.stateFor(key)
+    const at = this.now()
+    if (state.cooldownUntil > at) {
+      // Concurrent requests that all drew the same 429 count once; only an explicit
+      // Retry-After can push the end of the running cooldown further out.
+      if (retryAfterMs !== null) state.cooldownUntil = Math.max(state.cooldownUntil, at + retryAfterMs)
+      return state.cooldownUntil - at
+    }
+
+    const cooldownMs = retryAfterMs
+      ?? Math.min(this.maxCooldownMs, this.fallbackCooldownMs * (2 ** state.consecutivePenalties))
+    state.cooldownUntil = Math.max(state.cooldownUntil, at + cooldownMs)
+    const previousIntervalMs = state.intervalMs
+    state.floorIntervalMs = Math.min(this.maxIntervalMs, previousIntervalMs * FLOOR_FACTOR)
+    state.floorSetAt = at
+    state.intervalMs = Math.min(
+      this.maxIntervalMs,
+      Math.max(previousIntervalMs * SLOWDOWN_FACTOR, state.floorIntervalMs),
+    )
+    state.penalized = true
+    state.tokens = 0
+    state.quotaTokens = 0
+    state.updatedAt = at
+    state.successStreak = 0
+    state.consecutivePenalties += 1
+    this.onPenalty?.({ host: key, cooldownMs, intervalMs: state.intervalMs, retryAfterMs })
+    return state.cooldownUntil - at
+  }
+
+  noteSuccess(host: string): void {
+    const state = this.stateFor(host.toLowerCase())
+    state.consecutivePenalties = 0
+    state.successStreak += 1
+    if (state.successStreak % SUCCESSES_PER_SPEEDUP !== 0) return
+    const key = host.toLowerCase()
+    const floorFresh = state.penalized && this.now() - state.floorSetAt < FLOOR_TTL_MS
+    const lowerBoundMs = floorFresh ? state.floorIntervalMs : this.baseIntervalFor(key)
+    state.intervalMs = Math.max(lowerBoundMs, state.intervalMs * SPEEDUP_FACTOR)
+  }
+
+  cooldownRemainingMs(host: string): number {
+    const state = this.hosts.get(host.toLowerCase())
+    return state ? Math.max(0, state.cooldownUntil - this.now()) : 0
+  }
+
+  describe(host: string): { intervalMs: number; cooldownRemainingMs: number } {
+    const key = host.toLowerCase()
+    const state = this.hosts.get(key)
+    return {
+      intervalMs: state?.intervalMs ?? this.baseIntervalFor(key),
+      cooldownRemainingMs: this.cooldownRemainingMs(host),
+    }
+  }
+
+  /** The host's pacing config as declared, or null when it runs on the global defaults. */
+  pacingFor(host: string): HostPacingConfig | null {
+    return this.hostConfigs.get(host.toLowerCase()) ?? null
+  }
+
+  private baseIntervalFor(key: string): number {
+    return this.hostConfigs.get(key)?.intervalMs ?? this.baseIntervalMs
+  }
+
+  /**
+   * A penalty stretches the interval; the quota refills slower by the same factor, so
+   * a host whose long-window limit turned out tighter than declared also backs off.
+   */
+  private quotaRefillPerSecond(
+    key: string,
+    state: Pick<HostState, 'intervalMs'>,
+    quota: NonNullable<HostPacingConfig['quota']>,
+  ): number {
+    return quota.refillPerSecond * (this.baseIntervalFor(key) / state.intervalMs)
+  }
+
+  private burstFor(key: string, state: Pick<HostState, 'penalized'>): number {
+    return state.penalized ? 1 : (this.hostConfigs.get(key)?.burst ?? this.burst)
+  }
+
+  private throwIfCoolingDown(key: string): void {
+    const remainingMs = this.cooldownRemainingMs(key)
+    if (remainingMs > 0) throw new HostCoolingDownError(key, remainingMs)
+  }
+
+  private stateFor(key: string): HostState {
+    let state = this.hosts.get(key)
+    if (!state) {
+      const config = this.hostConfigs.get(key)
+      const baseIntervalMs = this.baseIntervalFor(key)
+      state = {
+        tokens: config?.burst ?? this.burst,
+        quotaTokens: config?.quota?.capacity ?? 0,
+        updatedAt: this.now(),
+        intervalMs: baseIntervalMs,
+        penalized: false,
+        floorIntervalMs: baseIntervalMs,
+        floorSetAt: 0,
+        cooldownUntil: 0,
+        consecutivePenalties: 0,
+        successStreak: 0,
+      }
+      this.hosts.set(key, state)
+    }
+    return state
+  }
+
+  private refill(key: string, state: HostState): void {
+    const at = this.now()
+    const elapsedMs = Math.max(0, at - state.updatedAt)
+    state.tokens = Math.min(this.burstFor(key, state), state.tokens + elapsedMs / state.intervalMs)
+    const quota = this.hostConfigs.get(key)?.quota
+    if (quota) {
+      state.quotaTokens = Math.min(
+        quota.capacity,
+        state.quotaTokens + (elapsedMs / 1000) * this.quotaRefillPerSecond(key, state, quota),
+      )
+    }
+    state.updatedAt = at
+  }
+}
+
+/**
+ * Wait until the quota bucket, already debited, climbs back to its floor: 0 for an
+ * interactive request, the background reserve for a background one.
+ */
+function quotaShortfallMs(
+  tokensAfter: number,
+  quota: NonNullable<HostPacingConfig['quota']>,
+  refillPerSecond: number,
+  background: boolean,
+): number {
+  const floor = background ? (quota.backgroundReserve ?? 0) : 0
+  if (tokensAfter >= floor) return 0
+  return Math.ceil(((floor - tokensAfter) / refillPerSecond) * 1000)
 }
 
 type FetchBudgetState = {
@@ -183,6 +439,7 @@ type FetchBudgetState = {
   startedAt: number
   now: () => number
   limiter: HostRateLimiter | null
+  background: boolean
 }
 
 const fetchBudgetStorage = new AsyncLocalStorage<FetchBudgetState>()
@@ -194,11 +451,12 @@ const fetchBudgetStorage = new AsyncLocalStorage<FetchBudgetState>()
  * app wiring time), so the caller cannot wrap the instance they use. AsyncLocalStorage
  * is the seam: WebSourceService opens a context, and every SafeFetchService request —
  * whichever instance issues it, however deep in a provider — charges that context.
+ * `background` marks work that must leave a host's quota reserve to interactive reads.
  */
 export async function runWithFetchBudget<T>(
   budget: FetchBudget,
   operation: () => Promise<T>,
-  options?: { limiter?: HostRateLimiter; now?: () => number },
+  options?: { limiter?: HostRateLimiter; now?: () => number; background?: boolean },
 ): Promise<{ result: T; usage: FetchBudgetUsage }> {
   const now = options?.now ?? (() => Date.now())
   const state: FetchBudgetState = {
@@ -207,6 +465,7 @@ export async function runWithFetchBudget<T>(
     startedAt: now(),
     now,
     limiter: options?.limiter ?? null,
+    background: options?.background === true,
   }
   const result = await fetchBudgetStorage.run(state, operation)
   return { result, usage: state.usage }
@@ -231,8 +490,42 @@ export async function chargeFetchBudget(host?: string): Promise<void> {
   if (elapsedMs > state.budget.deadlineMs) throw markExhausted(state, 'deadline')
   if (state.usage.fetches >= state.budget.maxFetches) throw markExhausted(state, 'fetches')
   if (state.usage.bytes >= state.budget.maxBytes) throw markExhausted(state, 'bytes')
+  // A request refused for a cooling host was never sent, so it costs no budget.
+  const coolingMs = host && state.limiter ? state.limiter.cooldownRemainingMs(host) : 0
+  if (host && coolingMs > 0) throw new HostCoolingDownError(host.toLowerCase(), coolingMs)
   state.usage.fetches += 1
-  if (host && state.limiter) await state.limiter.acquire(host)
+  if (host && state.limiter) await state.limiter.acquire(host, { background: state.background })
+}
+
+/**
+ * Feeds a final response back to the active budget's limiter: a 429 cools the host
+ * down, a success counts toward speeding it back up. No-op outside a budget context.
+ */
+function reportHostOutcome(url: URL, response: RequestResult): void {
+  const limiter = fetchBudgetStorage.getStore()?.limiter
+  if (!limiter) return
+  if (response.statusCode === 429) {
+    limiter.penalize(url.hostname, parseRetryAfter(response.headers['retry-after']))
+  } else if (response.statusCode < 400) {
+    limiter.noteSuccess(url.hostname)
+  }
+}
+
+/** Retry-After (delta seconds or HTTP date) in ms, clamped to 1s..1h; null when absent or unreadable. */
+export function parseRetryAfter(value: string | string[] | undefined): number | null {
+  const raw = firstHeader(value)?.trim()
+  if (!raw) return null
+
+  let delayMs: number
+  if (/^\d+$/.test(raw)) {
+    delayMs = Number.parseInt(raw, 10) * 1000
+  } else {
+    const retryAt = Date.parse(raw)
+    if (!Number.isFinite(retryAt)) return null
+    delayMs = retryAt - Date.now()
+  }
+  if (!Number.isFinite(delayMs)) return null
+  return Math.max(1_000, Math.min(60 * 60_000, delayMs))
 }
 
 /**
@@ -276,6 +569,32 @@ export class SafeFetchService {
   }
 
   async fetchText(inputUrl: string, options: SafeFetchOptions = {}): Promise<SafeFetchTextResult> {
+    const maxBytes = options.maxBytes ?? DEFAULT_MAX_BYTES
+    const { url, response } = await this.followRedirects(inputUrl, options, {
+      ...(options.method ? { method: options.method } : {}),
+      ...(options.body !== undefined ? { body: options.body } : {}),
+      ...(options.headers ? { headers: options.headers } : {}),
+    })
+    return this.toTextResult(url, response, maxBytes, options.encoding)
+  }
+
+  async fetchBuffer(inputUrl: string, options: SafeFetchBufferOptions): Promise<SafeFetchBufferResult> {
+    const maxBytes = options.maxBytes ?? DEFAULT_MAX_BYTES
+    const allowedContentTypes = options.contentTypes.map((value) => value.toLowerCase())
+    const { url, response } = await this.followRedirects(inputUrl, options, {})
+    return this.toBufferResult(url, response, maxBytes, allowedContentTypes)
+  }
+
+  /**
+   * Follows up to `maxRedirects` redirects, re-checking every target against the
+   * SSRF rules and charging the budget per hop. Returns the first non-redirect
+   * response, or a redirect that carries no Location header.
+   */
+  private async followRedirects(
+    inputUrl: string,
+    options: Pick<SafeFetchOptions, 'timeoutMs' | 'maxBytes' | 'maxRedirects'>,
+    firstRequestOverrides: Pick<SafeFetchOptions, 'method' | 'body' | 'headers'>,
+  ): Promise<{ url: URL; response: RequestResult }> {
     const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS
     const maxBytes = options.maxBytes ?? DEFAULT_MAX_BYTES
     const maxRedirects = options.maxRedirects ?? DEFAULT_MAX_REDIRECTS
@@ -283,11 +602,7 @@ export class SafeFetchService {
     let currentUrl = parseHttpUrl(inputUrl)
     // Redirect targets are always refetched with a body-less GET (303-style),
     // so a POST can never be replayed against an unexpected host.
-    let requestOverrides: Pick<SafeFetchOptions, 'method' | 'body' | 'headers'> = {
-      ...(options.method ? { method: options.method } : {}),
-      ...(options.body !== undefined ? { body: options.body } : {}),
-      ...(options.headers ? { headers: options.headers } : {}),
-    }
+    let requestOverrides = firstRequestOverrides
 
     for (let redirectCount = 0; redirectCount <= maxRedirects; redirectCount += 1) {
       const address = await this.resolveSafeAddress(currentUrl)
@@ -298,51 +613,18 @@ export class SafeFetchService {
         ...requestOverrides,
       })
 
-      if (isRedirect(response.statusCode)) {
-        const location = firstHeader(response.headers.location)
-        if (!location) {
-        return this.toTextResult(currentUrl, response, maxBytes, options.encoding)
-        }
-        requestOverrides = {}
-        if (redirectCount === maxRedirects) {
-          throw new RedirectLimitError()
-        }
-        currentUrl = parseHttpUrl(new URL(location, currentUrl).toString())
-        continue
+      if (!isRedirect(response.statusCode)) {
+        return { url: currentUrl, response }
       }
-
-      return this.toTextResult(currentUrl, response, maxBytes, options.encoding)
-    }
-
-    throw new RedirectLimitError()
-  }
-
-  async fetchBuffer(inputUrl: string, options: SafeFetchBufferOptions): Promise<SafeFetchBufferResult> {
-    const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS
-    const maxBytes = options.maxBytes ?? DEFAULT_MAX_BYTES
-    const maxRedirects = options.maxRedirects ?? DEFAULT_MAX_REDIRECTS
-    const allowedContentTypes = options.contentTypes.map((value) => value.toLowerCase())
-
-    let currentUrl = parseHttpUrl(inputUrl)
-
-    for (let redirectCount = 0; redirectCount <= maxRedirects; redirectCount += 1) {
-      const address = await this.resolveSafeAddress(currentUrl)
-      await chargeFetchBudget(currentUrl.hostname)
-      const response = await this.requestOnce(currentUrl, maxBytes, { timeoutMs, address })
-
-      if (isRedirect(response.statusCode)) {
-        const location = firstHeader(response.headers.location)
-        if (!location) {
-          return this.toBufferResult(currentUrl, response, maxBytes, allowedContentTypes)
-        }
-        if (redirectCount === maxRedirects) {
-          throw new RedirectLimitError()
-        }
-        currentUrl = parseHttpUrl(new URL(location, currentUrl).toString())
-        continue
+      const location = firstHeader(response.headers.location)
+      if (!location) {
+        return { url: currentUrl, response }
       }
-
-      return this.toBufferResult(currentUrl, response, maxBytes, allowedContentTypes)
+      requestOverrides = {}
+      if (redirectCount === maxRedirects) {
+        throw new RedirectLimitError()
+      }
+      currentUrl = parseHttpUrl(new URL(location, currentUrl).toString())
     }
 
     throw new RedirectLimitError()
@@ -382,6 +664,7 @@ export class SafeFetchService {
     maxBytes: number,
     allowedContentTypes: string[],
   ): SafeFetchBufferResult {
+    reportHostOutcome(url, response)
     const contentType = firstHeader(response.headers['content-type'])
     if (!contentType || !matchesContentType(contentType, allowedContentTypes)) {
       throw new UnsupportedContentTypeError(contentType ?? '<missing>')
@@ -423,6 +706,7 @@ export class SafeFetchService {
   }
 
   private toTextResult(url: URL, response: RequestResult, maxBytes: number, encoding?: string): SafeFetchTextResult {
+    reportHostOutcome(url, response)
     const contentType = firstHeader(response.headers['content-type'])
     if (contentType && !isSupportedContentType(contentType)) {
       throw new UnsupportedContentTypeError(contentType)
@@ -482,8 +766,8 @@ export function defaultRequester(url: URL, options: RequesterOptions): Promise<R
     const abort = () => {
       const reason = options.signal?.reason
       const error = reason instanceof Error ? reason : new FetchTimeoutError()
-      // Destroying the request alone can leave the response stream draining into
-      // the temp file, so tear both down; pipeline's failure then removes the file.
+      // Destroying the request alone can leave the response stream draining, so
+      // tear both down; the body pipeline then rejects.
       response?.destroy(error)
       req.destroy(error)
     }
@@ -516,8 +800,7 @@ export function defaultRequester(url: URL, options: RequesterOptions): Promise<R
       },
       async (res) => {
         response = res
-        const tempDir = await mkdtemp(join(tmpdir(), 'raph-safe-fetch-'))
-        const tempFile = join(tempDir, 'body')
+        const chunks: Buffer[] = []
         let bytesRead = 0
 
         res.on('data', (chunk: Buffer) => {
@@ -528,17 +811,19 @@ export function defaultRequester(url: URL, options: RequesterOptions): Promise<R
         })
 
         try {
-          await pipeline(res, createWriteStream(tempFile))
-          const body = await readFile(tempFile)
+          await pipeline(res, new Writable({
+            write(chunk: Buffer, _encoding, callback) {
+              chunks.push(chunk)
+              callback()
+            },
+          }))
           finish({
             statusCode: res.statusCode ?? 0,
             headers: res.headers,
-            body,
+            body: Buffer.concat(chunks),
           })
         } catch (error) {
           fail(error)
-        } finally {
-          await rm(tempDir, { recursive: true, force: true })
         }
       },
     )
@@ -557,8 +842,8 @@ export function defaultRequester(url: URL, options: RequesterOptions): Promise<R
 }
 
 /**
- * Bounds a request by wall-clock time. The rejection alone would leave the socket,
- * the response stream and the temp file alive — a server dripping one byte at a time
+ * Bounds a request by wall-clock time. The rejection alone would leave the socket
+ * and the response stream alive — a server dripping one byte at a time
  * never trips the socket inactivity timeout — so the signal is what actually stops
  * the work; the wrapper only reports it.
  */
@@ -597,18 +882,23 @@ function isRedirect(statusCode: number): boolean {
   return statusCode >= 300 && statusCode < 400
 }
 
-function firstHeader(header: string | string[] | undefined): string | undefined {
+export function firstHeader(header: string | string[] | undefined): string | undefined {
   return Array.isArray(header) ? header[0] : header
 }
 
+function mediaType(contentType: string): string {
+  return contentType.split(';', 1)[0].trim().toLowerCase()
+}
+
+/** fetchText's rule: any text/* type or XHTML. */
 function isSupportedContentType(contentType: string): boolean {
-  const normalized = contentType.split(';', 1)[0].trim().toLowerCase()
+  const normalized = mediaType(contentType)
   return normalized.startsWith('text/') || normalized === 'application/xhtml+xml'
 }
 
+/** fetchBuffer's rule: an exact match against the caller's allowlist. */
 function matchesContentType(contentType: string, allowed: string[]): boolean {
-  const normalized = contentType.split(';', 1)[0].trim().toLowerCase()
-  return allowed.includes(normalized)
+  return allowed.includes(mediaType(contentType))
 }
 
 function isBlockedIp(address: string): boolean {

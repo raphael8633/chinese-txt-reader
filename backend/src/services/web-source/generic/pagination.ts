@@ -1,4 +1,4 @@
-import { PAGE_PARAMS, shapeKey } from './urls.js'
+import { PAGE_PARAMS, shapeKey, trimTrailingSlash } from './urls.js'
 
 /** Only these extensions can spell a directory page; anything else is an asset. */
 const INDEX_NUMBERED = /^(.*\/)index[_-]?(\d+)\.(?:html?|php|shtml|shtm|aspx?|jsp)$/i
@@ -130,8 +130,4 @@ function canonicalSearch(params: URLSearchParams): string {
 function compareStrings(a: string, b: string): number {
   if (a < b) return -1
   return a > b ? 1 : 0
-}
-
-function trimTrailingSlash(path: string): string {
-  return path.length > 1 && path.endsWith('/') ? path.slice(0, -1) : path
 }

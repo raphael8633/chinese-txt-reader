@@ -3,18 +3,20 @@ import type Database from 'better-sqlite3'
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { readFile, rm } from 'node:fs/promises'
 import { join, extname, basename } from 'node:path'
-import { v4 as uuid } from 'uuid'
+import { randomUUID } from 'node:crypto'
 import { authHook } from '../auth.js'
 import { prepareMerge, projectWork, readWork, reconcileWorks, releaseWork, type ManifestCache, type Work } from '../services/sharedProgress.js'
 import { titleKey } from '../utils/titleKey.js'
 import { detectAndConvert } from '../utils/encoding.js'
-import { detectChapters, parseChaptersJson, splitParagraphs } from '../utils/bookText.js'
+import { detectChapters, mergeHardWrappedParagraphs } from '../../../shared/src/textParsing.js'
+import { parseChaptersJson } from '../utils/bookText.js'
 import { decodeHtmlEntities } from '../utils/htmlEntities.js'
 import {
   listActiveSupplementBatches,
   type WebSourceService,
   type WebSourceSupplementBatch,
 } from '../services/web-source/WebSourceService.js'
+import { mapWebSourceError, sendWebSourceFailure } from './webSourceErrors.js'
 
 interface BooksPluginOptions {
   db: Database.Database
@@ -94,9 +96,9 @@ export const booksRoutes: FastifyPluginAsync<BooksPluginOptions> = async (app, o
     }
 
     const utf8Text = decodeHtmlEntities(detectAndConvert(fileBuffer))
-    const paragraphs = splitParagraphs(utf8Text)
+    const paragraphs = mergeHardWrappedParagraphs(utf8Text)
     const chapters = detectChapters(paragraphs)
-    const bookId = uuid()
+    const bookId = randomUUID()
     const now = new Date().toISOString()
     const userId = req.userId
 
@@ -204,7 +206,7 @@ export const booksRoutes: FastifyPluginAsync<BooksPluginOptions> = async (app, o
       if (row.paragraph_count > 0) continue
       try {
         const text = await readFile(join(uploadsDir, userId, row.id, 'utf8.txt'), 'utf-8')
-        const paragraphs = splitParagraphs(text)
+        const paragraphs = mergeHardWrappedParagraphs(text)
         const chapters = detectChapters(paragraphs)
         db.prepare(
           `UPDATE books
@@ -311,9 +313,16 @@ export const booksRoutes: FastifyPluginAsync<BooksPluginOptions> = async (app, o
       return reply.code(304).header('etag', etag).send()
     }
 
-    const text = row.source_type === 'web'
-      ? await opts.webSourceService?.readBookText(userId, id) ?? ''
-      : await readFile(join(uploadsDir, userId, id, 'utf8.txt'), 'utf-8')
+    let text: string
+    try {
+      text = row.source_type === 'web'
+        ? await opts.webSourceService?.readBookText(userId, id) ?? ''
+        : await readFile(join(uploadsDir, userId, id, 'utf8.txt'), 'utf-8')
+    } catch (error) {
+      const mapped = mapWebSourceError(error, 'content')
+      if (mapped) return sendWebSourceFailure(reply, mapped)
+      throw error
+    }
 
     return reply
       .code(200)

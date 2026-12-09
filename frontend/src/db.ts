@@ -53,7 +53,8 @@ export interface LocalProgress {
 }
 
 export interface LocalSettings {
-  bookId: string | null
+  /** The settings row key; the global row is GLOBAL_SETTINGS_KEY. Never null: IndexedDB rejects a null key. */
+  bookId: string
   fontSizePx: number
   lineHeight: number
   letterSpacingPx: number

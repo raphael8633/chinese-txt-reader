@@ -1,3 +1,8 @@
+import type { HostPacingConfig } from '../fetch/SafeFetchService.js'
+
+/** Book title used when a source page names none. */
+export const FALLBACK_BOOK_TITLE = '線上書源'
+
 export type WebSourceChapter = {
   index: number
   title: string
@@ -28,6 +33,8 @@ export interface WebSourceProvider {
   readonly displayHost?: string
   /** A real chapter-list URL shape, shown when the host matches but the path does not. */
   readonly listUrlExample?: string
+  /** Request pacing per host this provider fetches from; omitted hosts use the global defaults. */
+  readonly pacing?: ReadonlyArray<{ host: string; config: HostPacingConfig }>
   canHandle(url: string): boolean
   /** True when the URL's host belongs to this provider even if the path shape is wrong. */
   canHandleHost?(url: string): boolean

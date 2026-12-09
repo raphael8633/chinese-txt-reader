@@ -1,5 +1,6 @@
 import iconv from 'iconv-lite'
 import jschardet from 'jschardet'
+import { firstHeader } from '../../fetch/SafeFetchService.js'
 
 /** jschardet on a full 4 MB buffer costs seconds; the first chunk decides the encoding just as well. */
 const DETECTION_SAMPLE_BYTES = 64 * 1024
@@ -85,10 +86,6 @@ function normalizeEncoding(label: string | null): string | null {
   if (normalized === 'utf-16be') return 'utf-16be'
   if (/^(euc-jp|shift_jis|sjis|euc-kr)$/.test(normalized)) return normalized
   return iconv.encodingExists(normalized) ? normalized : null
-}
-
-function firstHeader(value: string | string[] | undefined): string | undefined {
-  return Array.isArray(value) ? value[0] : value
 }
 
 function toBuffer(data: Uint8Array): Buffer {

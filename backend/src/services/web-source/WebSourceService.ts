@@ -1,10 +1,12 @@
 import type Database from 'better-sqlite3'
 import { createHash, randomUUID } from 'node:crypto'
-import { parseChapterOrdinal } from '../../utils/chapterOrdinal.js'
-import { readWork, reconcileWorks, remapSharedManifest } from '../sharedProgress.js'
+import { CHAPTER_NUMERAL_CLASS, parseChapterOrdinal } from '../../utils/chapterOrdinal.js'
+import { chapters as bookChapters, mapAnchor, matchChapterIdentity, readWork, reconcileWorks, remapSharedManifest, type Chapter, type ManifestCache } from '../sharedProgress.js'
 import { titleKey } from '../../utils/titleKey.js'
 import {
+  HostCoolingDownError,
   HostRateLimiter,
+  hostRateLimitedMessage,
   runWithFetchBudget,
   type FetchBudget,
   type FetchBudgetUsage,
@@ -13,12 +15,22 @@ import { WebSourceHttpError } from './fetchGuard.js'
 import { UnsupportedWebSourceError, type ParsedWebSource, type WebSourceChapter, type WebSourceProvider, type WebSourceSearchHit } from './types.js'
 import { summarizeSequenceWarnings, type WarningDetail } from './sequenceWarningSummary.js'
 import { analyzeChapterSequence } from './sequenceAnalysis.js'
+import { toSimplifiedQuery } from './textConversion.js'
+import { applyMissingTextRepairs, findMissingTextRepairs, type MissingTextRepair } from './missingTextRepair.js'
+import {
+  ChapterPrefetchAbandonedError,
+  ChapterPrefetcher,
+  WebSourcePrefetchLimitError,
+  type ChapterPrefetchStatus,
+  type PrefetchLogger,
+} from './chapterPrefetch.js'
 import {
   END_OF_BOOK_ANCHOR_KEY,
   START_OF_BOOK_ANCHOR_KEY,
+  createSupplementMatchKey,
   detectSupplementCandidates,
+  editDistance,
   mergeSupplements,
-  normalizeChapterName,
   type AlignChapter,
   type ChapterAnchor,
 } from './crossSourceSupplement.js'
@@ -50,8 +62,52 @@ const DEFAULT_CHAPTER_FETCH_BUDGET: FetchBudget = {
   maxBytes: 8 * 1024 * 1024,
   deadlineMs: 60_000,
 }
+/**
+ * Chapters kept ready around the reader on every web source of a work, so sources
+ * can be compared and switched without waiting: this many before the current
+ * chapter and this many after it.
+ */
+const READING_PREFETCH_BEFORE = 10
+const READING_PREFETCH_AFTER = 10
+/** Chapters per side an upstream-backed chapter window may span. */
+const UPSTREAM_WINDOW_MAX_SPAN = 20
+/** Chapters per side a cached-only window (server cache, no source site) may span. */
+const CACHED_WINDOW_MAX_SPAN = 100
+/** Memoised cross-source repairs, keyed by the primary and donor content hashes. */
+const REPAIR_CACHE_MAX = 5000
 
-export { UnsupportedWebSourceError }
+/** How long an interactive chapter read may wait out host cooldowns before failing. */
+const DEFAULT_CHAPTER_RATE_LIMIT_WAIT_MS = 45_000
+
+export { UnsupportedWebSourceError, WebSourcePrefetchLimitError, type ChapterPrefetchStatus }
+
+/**
+ * Where chapter `index` of `source` sits in `target`. Judged by the first chapter from
+ * `index` up to `lookahead` later whose place in `target` can be proven by name,
+ * stepping back by the distance skipped; null when none of them can.
+ */
+function mapNearbyChapter(source: Chapter[], target: Chapter[], index: number, lookahead: number): number | null {
+  for (const chapter of source) {
+    if (chapter.chapter_index < index) continue
+    if (chapter.chapter_index > index + lookahead) break
+    const mapped = mapAnchor(source, target, chapter.chapter_index, chapter.title)
+    if (mapped.kind === 'mapped') return Math.max(0, mapped.positionValue - (chapter.chapter_index - index))
+  }
+  return null
+}
+
+/** A chapter fetch gave up on a rate-limited host; `retryAfterMs` is when to try again. */
+export class WebSourceRateLimitedError extends Error {
+  readonly host: string
+  readonly retryAfterMs: number
+
+  constructor(host: string, retryAfterMs: number) {
+    super(hostRateLimitedMessage(retryAfterMs))
+    this.name = 'WebSourceRateLimitedError'
+    this.host = host
+    this.retryAfterMs = retryAfterMs
+  }
+}
 
 export class UnsupportedWebSourceHostError extends UnsupportedWebSourceError {
   constructor(url: string, host: string, supportedHosts: string[]) {
@@ -243,7 +299,7 @@ export type WebSourceSupplementAmbiguity = {
   donorBookId: string
   donorDisplayName: string
   reason: 'renamed_or_variant' | 'unbracketed' | 'mixed_with_supplement' | 'name_elsewhere'
-    | 'conflicting_donors' | 'pending_supplement' | 'no_name'
+    | 'conflicting_donors' | 'pending_supplement' | 'no_name' | 'superseded_version'
   donorTitles: string[]
   primaryTitles: string[]
   afterTitle: string | null
@@ -356,6 +412,34 @@ type WebBookChapterRow = {
   created_at: string
 }
 
+/**
+ * How one upstream chapter fetch waits. It is shared by everyone who joined the fetch:
+ * a reader joining a background fetch promotes it to interactive pacing.
+ */
+type ChapterFetchPolicy = {
+  background: boolean
+  /** Total host-cooldown wait allowed; null = unbounded. */
+  maxWaitMs: number | null
+  waitedMs: number
+  /** Settles when the fetch is promoted, cutting short a background-only wait. */
+  promoted: Promise<void>
+  promote: () => void
+  /** One per background owner; an unsent fetch is dropped only when all of them gave up. */
+  abandonChecks: Array<() => boolean>
+}
+
+type ChapterFlight = {
+  promise: Promise<StoredChapter>
+  policy: ChapterFetchPolicy
+  host: string
+}
+
+type ChapterReadMode = {
+  background?: boolean
+  /** Background only: true once the caller no longer wants the chapter. */
+  isAbandoned?: () => boolean
+}
+
 export class WebSourceService {
   private readonly db: Database.Database
   private readonly providers: WebSourceProvider[]
@@ -363,8 +447,8 @@ export class WebSourceService {
   private readonly now: () => string
   private readonly fetchConcurrency: number
   private readonly sleep: (delayMs: number) => Promise<void>
-  private readonly rateLimitRetryBaseMs: number
   private readonly rateLimitMaxRetries: number
+  private readonly chapterRateLimitWaitMs: number
   private readonly nowMs: () => number
   private readonly rateLimiter: HostRateLimiter
   private readonly chapterListBudget: FetchBudget
@@ -374,7 +458,10 @@ export class WebSourceService {
   private readonly loggedProviderMismatches = new Set<string>()
   private readonly previewCache = new Map<string, PreviewEntry>()
   private readonly supplementPreviewCache = new Map<string, SupplementPreviewEntry>()
-  private readonly chapterFetches = new Map<string, Promise<StoredChapter>>()
+  private readonly chapterFetches = new Map<string, ChapterFlight>()
+  private readonly repairCache = new Map<string, MissingTextRepair[]>()
+  private readonly prefetcher: ChapterPrefetcher
+  private readonly logger: PrefetchLogger
   private readonly fetchWaiters: Array<() => void> = []
   private readonly activeFetchHosts = new Set<string>()
   private readonly hostFetchWaiters = new Map<string, Array<() => void>>()
@@ -387,14 +474,17 @@ export class WebSourceService {
     now?: () => string
     fetchConcurrency?: number
     sleep?: (delayMs: number) => Promise<void>
+    /** Fallback cooldown for a 429 without Retry-After, doubled per consecutive 429. */
     rateLimitRetryBaseMs?: number
     rateLimitMaxRetries?: number
+    chapterRateLimitWaitMs?: number
     nowMs?: () => number
     rateLimiter?: HostRateLimiter
     chapterListBudget?: FetchBudget
     searchBudget?: FetchBudget
     chapterFetchBudget?: FetchBudget
     logDebug?: (message: string) => void
+    logger?: PrefetchLogger
   }) {
     this.db = deps.db
     this.providers = deps.providers
@@ -406,20 +496,115 @@ export class WebSourceService {
       : 4
     this.sleep = deps.sleep ?? ((delayMs) => new Promise((resolve) => setTimeout(resolve, delayMs)))
     const requestedRetryBaseMs = Math.floor(deps.rateLimitRetryBaseMs ?? 15_000)
-    this.rateLimitRetryBaseMs = Number.isFinite(requestedRetryBaseMs)
+    const fallbackCooldownMs = Number.isFinite(requestedRetryBaseMs)
       ? Math.max(1_000, Math.min(5 * 60_000, requestedRetryBaseMs))
       : 15_000
     const requestedMaxRetries = Math.floor(deps.rateLimitMaxRetries ?? 3)
     this.rateLimitMaxRetries = Number.isFinite(requestedMaxRetries)
       ? Math.max(0, Math.min(5, requestedMaxRetries))
       : 3
+    this.chapterRateLimitWaitMs = deps.chapterRateLimitWaitMs ?? DEFAULT_CHAPTER_RATE_LIMIT_WAIT_MS
     this.nowMs = deps.nowMs ?? (() => Date.now())
     this.rateLimiter = deps.rateLimiter
-      ?? new HostRateLimiter({ now: this.nowMs, sleep: this.sleep })
+      ?? new HostRateLimiter({ now: this.nowMs, sleep: this.sleep, fallbackCooldownMs })
+    for (const provider of this.providers) {
+      for (const { host, config } of provider.pacing ?? []) this.rateLimiter.configureHost(host, config)
+    }
     this.chapterListBudget = deps.chapterListBudget ?? DEFAULT_CHAPTER_LIST_BUDGET
     this.searchBudget = deps.searchBudget ?? DEFAULT_SEARCH_BUDGET
     this.chapterFetchBudget = deps.chapterFetchBudget ?? DEFAULT_CHAPTER_FETCH_BUDGET
     this.logDebug = deps.logDebug ?? ((message) => console.debug(message))
+    this.logger = deps.logger ?? { warn: (details, message) => console.warn(message, details) }
+    this.prefetcher = new ChapterPrefetcher({
+      db: this.db,
+      nowMs: this.nowMs,
+      sleep: this.sleep,
+      logger: this.logger,
+      assertWebBook: (userId, bookId) => {
+        const book = this.db.prepare(
+          'SELECT source_type FROM books WHERE id = ? AND user_id = ?',
+        ).get(bookId, userId) as { source_type: string } | undefined
+        if (book?.source_type !== 'web') throw new WebSourceNotFoundError()
+      },
+      fetchChapter: (userId, bookId, row, isAbandoned) =>
+        this.readChapterContent(userId, bookId, row, false, { background: true, isAbandoned }),
+    })
+  }
+
+  /**
+   * Starts (or widens) a background walk that fills the server cache from `fromIndex`
+   * to the end of the book, or over `maxChapters` chapter indexes when given;
+   * idempotent per user and book.
+   */
+  startChapterPrefetch(userId: string, bookId: string, fromIndex: number, maxChapters?: number): ChapterPrefetchStatus {
+    return this.prefetcher.start(userId, bookId, fromIndex, maxChapters)
+  }
+
+  /**
+   * Prefetch for a reader sitting at `fromIndex` of `bookId`. Every web source of the
+   * reader's work gets the chapters around that position, located by chapter name on
+   * the other sources. The book being read is also walked on to its end when it is
+   * the source the work prefers, or belongs to no work. Returns the status of
+   * `bookId`; the other sources are best effort.
+   */
+  startReadingPrefetch(userId: string, bookId: string, fromIndex: number): ChapterPrefetchStatus {
+    const work = this.db.prepare(
+      `SELECT w.id, w.preferred_book_id FROM reading_work_members m
+       JOIN reading_works w ON w.id = m.work_id
+       WHERE m.user_id = ? AND m.book_id = ?`,
+    ).get(userId, bookId) as { id: string; preferred_book_id: string | null } | undefined
+    const others = work
+      ? this.db.prepare(
+        `SELECT b.id FROM reading_work_members m
+         JOIN books b ON b.id = m.book_id AND b.user_id = m.user_id
+         WHERE m.work_id = ? AND m.user_id = ? AND b.id != ? AND b.source_type = 'web'
+         ORDER BY b.created_at, b.id`,
+      ).all(work.id, userId, bookId) as Array<{ id: string }>
+      : []
+    const preferred = !work || work.preferred_book_id === null || work.preferred_book_id === bookId
+    // Chapters behind the reader are only worth fetching when there is another source to compare with.
+    const walkFrom = others.length > 0 ? Math.max(0, fromIndex - READING_PREFETCH_BEFORE) : fromIndex
+    const status = preferred
+      ? this.prefetcher.start(userId, bookId, walkFrom)
+      : this.startNearbyPrefetch(userId, bookId, fromIndex)
+    try {
+      this.prefetchOtherSources(userId, bookId, fromIndex, others)
+    } catch (error) {
+      this.logger.warn(
+        { bookId, err: error },
+        'Web source prefetch of other sources failed',
+      )
+    }
+    return status
+  }
+
+  private startNearbyPrefetch(userId: string, bookId: string, index: number): ChapterPrefetchStatus {
+    const from = Math.max(0, index - READING_PREFETCH_BEFORE)
+    return this.prefetcher.start(userId, bookId, from, index + READING_PREFETCH_AFTER + 1 - from)
+  }
+
+  /** A source with no provable counterpart of the reader's chapters, or no free job slot, is skipped. */
+  private prefetchOtherSources(userId: string, bookId: string, fromIndex: number, others: Array<{ id: string }>): void {
+    if (others.length === 0) return
+    const cache: ManifestCache = new Map()
+    const reading = bookChapters(this.db, userId, bookId, cache)
+    for (const other of others) {
+      const index = mapNearbyChapter(reading, bookChapters(this.db, userId, other.id, cache), fromIndex, READING_PREFETCH_AFTER)
+      if (index === null) continue
+      try {
+        this.startNearbyPrefetch(userId, other.id, index)
+      } catch (error) {
+        if (!(error instanceof WebSourcePrefetchLimitError)) throw error
+      }
+    }
+  }
+
+  cancelChapterPrefetch(userId: string, bookId: string): boolean {
+    return this.prefetcher.cancel(userId, bookId)
+  }
+
+  getChapterPrefetch(userId: string, bookId: string): ChapterPrefetchStatus | null {
+    return this.prefetcher.get(userId, bookId)
   }
 
   /** Registry metadata for the client's source picker, in registration order. */
@@ -588,22 +773,7 @@ export class WebSourceService {
         now,
       )
 
-      const insertChapter = this.db.prepare(
-        `INSERT INTO web_book_chapters (
-           book_id, user_id, chapter_index, title, url, chapter_key, created_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-      )
-      for (const chapter of chapters) {
-        insertChapter.run(
-          bookId,
-          userId,
-          chapter.index,
-          chapter.title,
-          chapter.url,
-          chapter.chapterKey,
-          now,
-        )
-      }
+      this.insertManifestRows(bookId, userId, chapters, now)
       reconcileWorks(this.db, userId)
     })
     transaction()
@@ -648,47 +818,18 @@ export class WebSourceService {
   }
 
   async refreshFromSource(userId: string, bookId: string): Promise<WebSourceRefreshResult> {
-    const book = this.db.prepare(
-      `SELECT id, title, file_size, char_count, paragraph_count, source_type,
-              source_url, provider_id, manifest_version, created_at
-       FROM books
-       WHERE id = ? AND user_id = ?`,
-    ).get(bookId, userId) as {
-      id: string
-      title: string
-      file_size: number
-      char_count: number
-      paragraph_count: number
-      source_type: string
-      source_url: string | null
-      provider_id: string | null
-      manifest_version: number
-      created_at: string
-    } | undefined
-    if (!book) throw new WebSourceNotFoundError()
-    if (book.source_type !== 'web' || !book.source_url) {
-      throw new UnsupportedWebSourceError(book.source_url ?? '')
-    }
+    const book = this.loadWebBook(userId, bookId)
+    const sourceUrl = book.source_url!
 
-    const provider = this.resolveProvider(book.provider_id, book.source_url, { revalidate: true })
-    if (!provider) throw new UnsupportedWebSourceError(book.source_url)
+    const provider = this.resolveProvider(book.provider_id, sourceUrl, { revalidate: true })
+    if (!provider) throw new UnsupportedWebSourceError(sourceUrl)
 
-    const previousChapters = this.db.prepare(
-      `SELECT chapter_index, title, url, chapter_key
-       FROM web_book_chapters
-       WHERE book_id = ? AND user_id = ?
-       ORDER BY chapter_index`,
-    ).all(bookId, userId) as Array<{
-      chapter_index: number
-      title: string
-      url: string
-      chapter_key: string | null
-    }>
+    const previousChapters = this.loadManifestRows(bookId, userId)
     const supplements = this.loadActiveSupplements(bookId, userId)
 
     const { parsed, warnings: fetchWarnings } = await this.parseChapterListWithBudget(
       provider,
-      book.source_url,
+      sourceUrl,
     )
     if (parsed.chapters.length > MAX_WEB_SOURCE_CHAPTERS) {
       throw new WebSourceTooLargeError()
@@ -700,83 +841,21 @@ export class WebSourceService {
     // Supplement rows are the source of truth: a refresh re-merges them into the
     // fresh primary parse instead of discarding them with the old manifest.
     const merge = describeSupplementMerge(primaryChapters, supplements)
-    const chapters = merge.chapters
     const sequence = analyzeChapterSequence(parsed.chapters)
-    const debugMessages = [...(parsed.debugMessages ?? []), ...sequence.debugMessages, ...merge.debugMessages]
-    const now = this.now()
-    const nextVersion = book.manifest_version + 1
-    const chaptersJson = JSON.stringify(toChapterMetadata(chapters))
-
-    const replaceManifest = this.db.transaction(() => {
-      const current = this.db.prepare(
-        `SELECT manifest_version FROM books WHERE id = ? AND user_id = ?`,
-      ).get(bookId, userId) as { manifest_version: number } | undefined
-      if (!current) throw new WebSourceNotFoundError()
-      if (current.manifest_version !== book.manifest_version) {
-        throw new WebSourceRefreshConflictError()
-      }
-
-      this.replaceManifestRows(bookId, userId, chapters, now)
-      const updated = this.db.prepare(
-        `UPDATE books
-         SET paragraph_count = ?, chapters_json = ?, source_url = ?, provider_id = ?,
-             manifest_version = ?, updated_at = ?
-         WHERE id = ? AND user_id = ? AND manifest_version = ?`,
-      ).run(
-        chapters.length,
-        chaptersJson,
-        parsed.sourceUrl,
-        provider.providerId,
-        nextVersion,
-        now,
-        bookId,
-        userId,
-        book.manifest_version,
-      )
-      if (updated.changes !== 1) throw new WebSourceRefreshConflictError()
-      // Progress is read here, after the network parse: a save made while the
-      // parse was in flight must be the position that gets remapped (not a stale one).
-      const remap = this.remapStoredProgress(bookId, userId, previousChapters, chapters)
-      this.applyProgressRemap(bookId, userId, remap)
-      remapSharedManifest(this.db, userId, bookId, previousChapters,
-        chapters.map(c => ({chapter_index:c.index,title:c.title,url:c.url,chapter_key:c.chapterKey})), nextVersion)
-      this.retireSupplements(merge.retired)
-      return remap
+    return this.commitManifest(userId, book, {
+      previousChapters,
+      chapters: merge.chapters,
+      retired: merge.retired,
+      now: this.now(),
+      source: { url: parsed.sourceUrl, providerId: provider.providerId },
+      warnings: [
+        ...(parsed.warnings ?? []),
+        ...fetchWarnings,
+        ...sequence.warnings,
+        ...merge.warnings,
+      ],
+      debugMessages: [...(parsed.debugMessages ?? []), ...sequence.debugMessages, ...merge.debugMessages],
     })
-    const progressRemap = replaceManifest()
-    const { warnings, warningDetails } = summarizeSequenceWarnings([
-      ...(parsed.warnings ?? []),
-      ...fetchWarnings,
-      ...sequence.warnings,
-      ...merge.warnings,
-      ...progressRemapWarnings(progressRemap),
-    ])
-
-    return {
-      book: {
-        id: book.id,
-        title: book.title,
-        charCount: book.char_count,
-        fileSize: book.file_size,
-        paragraphCount: chapters.length,
-        chapters: toChapterMetadata(chapters),
-        createdAt: book.created_at,
-        updatedAt: now,
-        sourceType: 'web',
-        sourceUrl: parsed.sourceUrl,
-        manifestVersion: nextVersion,
-        ...this.supplementBatchState(bookId, userId),
-        ...(warnings.length > 0 ? { warnings } : {}),
-        ...(warningDetails.length > 0 ? { warningDetails } : {}),
-        ...(debugMessages.length > 0 ? { debugMessages } : {}),
-      },
-      previousChapterCount: previousChapters.length,
-      newChapterCount: chapters.length,
-      progressRemap,
-      ...(warnings.length > 0 ? { warnings } : {}),
-      ...(warningDetails.length > 0 ? { warningDetails } : {}),
-      ...(debugMessages.length > 0 ? { debugMessages } : {}),
-    }
   }
 
   /**
@@ -817,6 +896,8 @@ export class WebSourceService {
     const ambiguous: WebSourceSupplementAmbiguity[] = []
     const excludedNotes: WebSourceSupplementPreview['excludedNotes'] = []
     const claimedBrackets = new Map<string, { donorBookId: string; names: Set<string> }>()
+    // Same key detection aligns on, so two donors writing 第1桶金/第一桶金 agree.
+    const matchKey = createSupplementMatchKey(book.title)
     for (const sibling of siblings) {
       const donorProvider = this.resolveProvider(sibling.provider_id, sibling.source_url!)
       // The generic heuristic parser is out of scope as a donor.
@@ -827,7 +908,7 @@ export class WebSourceService {
       const donorChapters: AlignChapter[] = this.loadManifestRows(sibling.id, userId)
         .filter((row) => !donorOwnSupplements.has(row.url))
         .map((row) => ({ index: row.chapter_index, title: row.title, url: row.url, chapterKey: row.chapter_key || row.url }))
-      const detection = detectSupplementCandidates(primary, donorChapters)
+      const detection = detectSupplementCandidates(primary, donorChapters, { bookTitle: book.title })
       donors.push({
         bookId: sibling.id,
         providerId: donorProvider.providerId,
@@ -850,7 +931,7 @@ export class WebSourceService {
       }
       for (const title of detection.excludedNotes) excludedNotes.push({ ...donorFields, title })
       for (const draft of detection.candidates) {
-        const name = normalizeChapterName(draft.title)
+        const name = matchKey(draft.title)
         const donorPosition = donorChapters.findIndex(chapter => chapter.url === draft.url)
         const primaryPosition = primaryIndexByKey.get(draft.anchorAfter.chapterKey)!
         const ambiguity = (reason: WebSourceSupplementAmbiguity['reason']) => ambiguous.push({
@@ -1116,8 +1197,43 @@ export class WebSourceService {
       ...(change.add ?? []),
     ]
     const merge = describeSupplementMerge(primary, supplements)
-    const chapters = merge.chapters
-    const debugMessages = merge.debugMessages
+    return this.commitManifest(userId, book, {
+      previousChapters,
+      chapters: merge.chapters,
+      retired: merge.retired,
+      now,
+      beforeWrite: change.beforeWrite,
+      warnings: merge.warnings,
+      debugMessages: merge.debugMessages,
+    })
+  }
+
+  /**
+   * Writes a replacement manifest in one transaction guarded by the manifest
+   * version `book` was read at, remaps per-book and shared progress, and builds
+   * the result. `source` (refresh only) also rewrites the book's directory URL and
+   * provider. `warnings` precede the progress-remap warnings.
+   */
+  private commitManifest(
+    userId: string,
+    book: WebBookRecord,
+    change: {
+      previousChapters: ManifestRow[]
+      chapters: ResolvedWebSourceChapter[]
+      retired: Array<{ id: string; matchedTitle: string }>
+      now: string
+      source?: { url: string; providerId: string }
+      beforeWrite?: () => void
+      warnings: string[]
+      debugMessages: string[]
+    },
+  ): WebSourceRefreshResult {
+    const bookId = book.id
+    const { previousChapters, chapters, now, source, debugMessages } = change
+    const nextRows: ManifestRow[] = chapters.map((chapter) => ({
+      chapter_index: chapter.index, title: chapter.title, url: chapter.url, chapter_key: chapter.chapterKey,
+    }))
+    const chaptersJson = JSON.stringify(toChapterMetadata(chapters))
     const nextVersion = book.manifest_version + 1
 
     const progressRemap = this.db.transaction(() => {
@@ -1126,24 +1242,32 @@ export class WebSourceService {
       ).get(bookId, userId) as { manifest_version: number } | undefined
       if (!current) throw new WebSourceNotFoundError()
       if (current.manifest_version !== book.manifest_version) throw new WebSourceRefreshConflictError()
-      change.beforeWrite()
+      change.beforeWrite?.()
       this.replaceManifestRows(bookId, userId, chapters, now)
-      const updated = this.db.prepare(
-        `UPDATE books
-         SET paragraph_count = ?, chapters_json = ?, manifest_version = ?, updated_at = ?
-         WHERE id = ? AND user_id = ? AND manifest_version = ?`,
-      ).run(chapters.length, JSON.stringify(toChapterMetadata(chapters)), nextVersion, now, bookId, userId,
-        book.manifest_version)
+      const updated = source
+        ? this.db.prepare(
+          `UPDATE books
+           SET paragraph_count = ?, chapters_json = ?, source_url = ?, provider_id = ?,
+               manifest_version = ?, updated_at = ?
+           WHERE id = ? AND user_id = ? AND manifest_version = ?`,
+        ).run(chapters.length, chaptersJson, source.url, source.providerId, nextVersion, now, bookId, userId,
+          book.manifest_version)
+        : this.db.prepare(
+          `UPDATE books
+           SET paragraph_count = ?, chapters_json = ?, manifest_version = ?, updated_at = ?
+           WHERE id = ? AND user_id = ? AND manifest_version = ?`,
+        ).run(chapters.length, chaptersJson, nextVersion, now, bookId, userId, book.manifest_version)
       if (updated.changes !== 1) throw new WebSourceRefreshConflictError()
-      const remap = this.remapStoredProgress(bookId, userId, previousChapters, chapters)
+      // Progress is read here, after any network parse: a save made while the
+      // parse was in flight must be the position that gets remapped (not a stale one).
+      const remap = this.remapStoredProgress(bookId, userId, previousChapters, nextRows)
       this.applyProgressRemap(bookId, userId, remap)
-      remapSharedManifest(this.db, userId, bookId, previousChapters,
-        chapters.map(c => ({chapter_index:c.index,title:c.title,url:c.url,chapter_key:c.chapterKey})), nextVersion)
-      this.retireSupplements(merge.retired)
+      remapSharedManifest(this.db, userId, bookId, previousChapters, nextRows, nextVersion)
+      this.retireSupplements(change.retired)
       return remap
     })()
     const { warnings, warningDetails } = summarizeSequenceWarnings([
-      ...merge.warnings,
+      ...change.warnings,
       ...progressRemapWarnings(progressRemap),
     ])
 
@@ -1158,7 +1282,7 @@ export class WebSourceService {
         createdAt: book.created_at,
         updatedAt: now,
         sourceType: 'web',
-        sourceUrl: book.source_url ?? '',
+        sourceUrl: source?.url ?? book.source_url ?? '',
         manifestVersion: nextVersion,
         ...this.supplementBatchState(bookId, userId),
         ...(warnings.length > 0 ? { warnings } : {}),
@@ -1221,13 +1345,13 @@ export class WebSourceService {
     bookId: string,
     userId: string,
     previousChapters: ManifestRow[],
-    chapters: ResolvedWebSourceChapter[],
+    nextRows: ManifestRow[],
   ): WebSourceRefreshResult['progressRemap'] {
     const progress = this.db.prepare(
       `SELECT position_type, position_value FROM reading_progress WHERE book_id = ? AND user_id = ?`,
     ).get(bookId, userId) as { position_type: string; position_value: number } | undefined
     return progress?.position_type === 'chapter_index'
-      ? remapChapterPosition(previousChapters, chapters, progress.position_value)
+      ? remapChapterPosition(previousChapters, nextRows, progress.position_value)
       : null
   }
 
@@ -1241,6 +1365,23 @@ export class WebSourceService {
     this.db.prepare(
       `DELETE FROM web_book_chapters WHERE book_id = ? AND user_id = ?`,
     ).run(bookId, userId)
+    this.insertManifestRows(bookId, userId, chapters, now)
+    this.db.prepare(
+      `DELETE FROM web_source_chapter_cache
+       WHERE book_id = ? AND user_id = ?
+         AND source_url NOT IN (
+           SELECT url FROM web_book_chapters WHERE book_id = ? AND user_id = ?
+         )`,
+    ).run(bookId, userId, bookId, userId)
+  }
+
+  /** Must run inside the caller's transaction. */
+  private insertManifestRows(
+    bookId: string,
+    userId: string,
+    chapters: ResolvedWebSourceChapter[],
+    now: string,
+  ): void {
     const insertChapter = this.db.prepare(
       `INSERT INTO web_book_chapters (
          book_id, user_id, chapter_index, title, url, chapter_key, created_at
@@ -1249,13 +1390,6 @@ export class WebSourceService {
     for (const chapter of chapters) {
       insertChapter.run(bookId, userId, chapter.index, chapter.title, chapter.url, chapter.chapterKey, now)
     }
-    this.db.prepare(
-      `DELETE FROM web_source_chapter_cache
-       WHERE book_id = ? AND user_id = ?
-         AND source_url NOT IN (
-           SELECT url FROM web_book_chapters WHERE book_id = ? AND user_id = ?
-         )`,
-    ).run(bookId, userId, bookId, userId)
   }
 
   /** Must run inside the caller's transaction. */
@@ -1302,7 +1436,7 @@ export class WebSourceService {
           () => provider.search(query),
         )
         for (const hit of providerHits) {
-          if (seen.has(hit.url) || ownedUrls.has(hit.url)) continue
+          if (seen.has(hit.url) || ownedUrls.has(hit.url) || !isRelevantSearchHit(query, hit.title)) continue
           seen.add(hit.url)
           hits.push(hit)
         }
@@ -1349,14 +1483,21 @@ export class WebSourceService {
     return parts.join('\n\n')
   }
 
+  /**
+   * Reads chapters `center - before` .. `center + after`. An upstream window spans at
+   * most 20 chapters per side; `cachedOnly` returns just the chapters the server
+   * already holds, never contacts the source site, and spans up to 100 per side.
+   */
   async readChapterWindow(
     userId: string,
     bookId: string,
-    window: { center: number; before: number; after: number; refresh?: boolean },
+    window: { center: number; before: number; after: number; refresh?: boolean; cachedOnly?: boolean },
   ): Promise<WebSourceChapterWindow> {
+    const cachedOnly = window.cachedOnly === true
+    const maxSpan = cachedOnly ? CACHED_WINDOW_MAX_SPAN : UPSTREAM_WINDOW_MAX_SPAN
     const center = Math.max(0, Math.floor(window.center))
-    const before = Math.max(0, Math.min(20, Math.floor(window.before)))
-    const after = Math.max(0, Math.min(20, Math.floor(window.after)))
+    const before = Math.max(0, Math.min(maxSpan, Math.floor(window.before)))
+    const after = Math.max(0, Math.min(maxSpan, Math.floor(window.after)))
     const start = Math.max(0, center - before)
     const end = center + after
     const rows = this.db
@@ -1368,9 +1509,13 @@ export class WebSourceService {
       )
       .all(userId, bookId, start, end) as WebBookChapterRow[]
 
-    const chapters = await Promise.all(rows.map(async (row) => {
-      const stored = await this.readChapterContent(userId, bookId, row, window.refresh === true)
-      const text = stripMatchingChapterHeading(row.title, stored.text)
+    const donors = this.repairDonors(userId, bookId)
+    const chapters = (await Promise.all(rows.map(async (row) => {
+      const stored = cachedOnly
+        ? this.readCachedChapter(userId, bookId, row)
+        : await this.readChapterContent(userId, bookId, row, window.refresh === true)
+      if (!stored) return null
+      const text = this.repairMissingText(userId, donors, row, stored)
       return {
         index: row.chapter_index,
         title: row.title,
@@ -1379,8 +1524,8 @@ export class WebSourceService {
         contentHash: sha256(text),
         text,
       }
-    }))
-    if (window.refresh === true && chapters.length > 0) {
+    }))).filter((chapter) => chapter !== null)
+    if (!cachedOnly && window.refresh === true && chapters.length > 0) {
       this.db.prepare(
         'UPDATE books SET updated_at = ? WHERE id = ? AND user_id = ?',
       ).run(this.now(), bookId, userId)
@@ -1388,46 +1533,147 @@ export class WebSourceService {
     return { chapters }
   }
 
+  /** Served chapter hashes for revalidating offline copies; cached chapters only, never fetches. */
+  async readChapterHashes(
+    userId: string,
+    bookId: string,
+    window: { center: number; before: number; after: number },
+  ): Promise<{ chapters: Array<{ index: number; sourceUrl: string; contentHash: string }> }> {
+    const { chapters } = await this.readChapterWindow(userId, bookId, { ...window, cachedOnly: true })
+    return { chapters: chapters.map(({ index, sourceUrl, contentHash }) => ({ index, sourceUrl, contentHash })) }
+  }
+
+  /** The other web sources of the book's work, with manifests for locating a chapter in each. */
+  private repairDonors(userId: string, bookId: string): { reading: Chapter[]; others: Array<{ id: string; chapters: Chapter[] }> } | null {
+    const work = readWork(this.db, userId, bookId)
+    if (!work) return null
+    const ids = this.db.prepare(
+      `SELECT b.id FROM reading_work_members m
+       JOIN books b ON b.id = m.book_id AND b.user_id = m.user_id
+       WHERE m.work_id = ? AND m.user_id = ? AND b.id != ? AND b.source_type = 'web'
+       ORDER BY b.created_at, b.id`,
+    ).all(work.id, userId, bookId) as Array<{ id: string }>
+    if (ids.length === 0) return null
+    const cache: ManifestCache = new Map()
+    return {
+      reading: bookChapters(this.db, userId, bookId, cache),
+      others: ids.map(({ id }) => ({ id, chapters: bookChapters(this.db, userId, id, cache) })),
+    }
+  }
+
+  /**
+   * The chapter body as served: heading stripped, and text the other sources of the work
+   * still have filled in where this copy lost it (see missingTextRepair.ts). Uses only
+   * server-cached donor chapters; the stored text is never changed.
+   */
+  private repairMissingText(
+    userId: string,
+    donors: ReturnType<WebSourceService['repairDonors']>,
+    row: WebBookChapterRow,
+    stored: StoredChapter,
+  ): string {
+    const text = stripMatchingChapterHeading(row.title, stored.text)
+    if (!donors) return text
+    const donorRows: StoredChapter[] = []
+    const donorTitles: string[] = []
+    for (const other of donors.others) {
+      const mapped = mapAnchor(donors.reading, other.chapters, row.chapter_index, row.title)
+      if (mapped.kind !== 'mapped') continue
+      const target = other.chapters.find((chapter) => chapter.chapter_index === mapped.positionValue)
+      if (!target) continue
+      const donor = this.readOwnCachedChapter(userId, other.id, { chapter_index: target.chapter_index, title: target.title, url: target.url, created_at: '' })
+        ?? this.readSharedCachedChapter(target.url)
+      if (!donor) continue
+      donorRows.push(donor)
+      donorTitles.push(target.title)
+    }
+    if (donorRows.length === 0) return text
+    const key = [stored.content_hash, ...donorRows.map((donor) => donor.content_hash)].join('|')
+    let repairs = this.repairCache.get(key)
+    if (repairs) {
+      this.repairCache.delete(key)
+    } else {
+      repairs = findMissingTextRepairs(text, donorRows.map((donor, index) => stripMatchingChapterHeading(donorTitles[index], donor.text)))
+      if (this.repairCache.size >= REPAIR_CACHE_MAX) this.repairCache.delete(this.repairCache.keys().next().value!)
+    }
+    this.repairCache.set(key, repairs)
+    return applyMissingTextRepairs(text, repairs)
+  }
+
   private async readChapterContent(
     userId: string,
     bookId: string,
     row: WebBookChapterRow,
     refresh = false,
+    mode: ChapterReadMode = {},
   ): Promise<StoredChapter> {
-    const fetchKey = `${userId}\u0000${bookId}\u0000${row.url}`
-    const existingFetch = this.chapterFetches.get(fetchKey)
-    if (existingFetch) return existingFetch
-
     if (!refresh) {
-      const cached = this.db.prepare(
-        `SELECT text, content_hash, fetched_at
-         FROM web_source_chapter_cache
-         WHERE book_id = ? AND user_id = ? AND source_url = ?`,
-      ).get(bookId, userId, row.url) as StoredChapter | undefined
+      const cached = this.readOwnCachedChapter(userId, bookId, row)
       if (cached) return cached
     }
 
-    const pending = this.fetchAndStoreChapter(userId, bookId, row)
-    this.chapterFetches.set(fetchKey, pending)
-    try {
-      return await pending
-    } finally {
-      if (this.chapterFetches.get(fetchKey) === pending) {
-        this.chapterFetches.delete(fetchKey)
-      }
+    const provider = this.resolveChapterProvider(userId, bookId, row)
+    const shareable = provider.providerId !== GENERIC_PROVIDER_ID
+    if (!refresh && shareable) {
+      const shared = this.readSharedCachedChapter(row.url)
+      if (shared) return this.storeChapter(userId, bookId, row.url, shared)
     }
+
+    const fetchKey = shareable ? `url\u0000${row.url}` : `${userId}\u0000${bookId}\u0000${row.url}`
+    let flight = this.chapterFetches.get(fetchKey)
+    if (flight) {
+      this.joinChapterFlight(flight, mode)
+    } else {
+      flight = this.startChapterFlight(fetchKey, provider, row.url, mode)
+    }
+    return this.storeChapter(userId, bookId, row.url, await flight.promise)
   }
 
-  private async fetchAndStoreChapter(
-    userId: string,
-    bookId: string,
-    row: WebBookChapterRow,
-  ): Promise<StoredChapter> {
+  /** This book's server copy of the chapter, else a shareable copy another book holds; never fetches. */
+  private readCachedChapter(userId: string, bookId: string, row: WebBookChapterRow): StoredChapter | null {
+    const own = this.readOwnCachedChapter(userId, bookId, row)
+    if (own) return own
+    let shareable: boolean
+    try {
+      shareable = this.resolveChapterProvider(userId, bookId, row).providerId !== GENERIC_PROVIDER_ID
+    } catch {
+      return null
+    }
+    const shared = shareable ? this.readSharedCachedChapter(row.url) : undefined
+    return shared ? this.storeChapter(userId, bookId, row.url, shared) : null
+  }
+
+  private readOwnCachedChapter(userId: string, bookId: string, row: WebBookChapterRow): StoredChapter | undefined {
+    return this.db.prepare(
+      `SELECT text, content_hash, fetched_at
+       FROM web_source_chapter_cache
+       WHERE book_id = ? AND user_id = ? AND source_url = ?`,
+    ).get(bookId, userId, row.url) as StoredChapter | undefined
+  }
+
+  /**
+   * A dedicated provider's chapter text depends only on its URL, so it is shared
+   * across books and users; generic extraction depends on the heuristics of the
+   * day and stays per book, and rows a generic book wrote are never lent out.
+   */
+  private readSharedCachedChapter(url: string): StoredChapter | undefined {
+    return this.db.prepare(
+      `SELECT k.text, k.content_hash, k.fetched_at
+       FROM web_source_chapter_cache k
+       JOIN books b ON b.id = k.book_id
+       WHERE k.source_url = ? AND b.provider_id IS NOT NULL AND b.provider_id != ?
+       ORDER BY k.fetched_at DESC
+       LIMIT 1`,
+    ).get(url, GENERIC_PROVIDER_ID) as StoredChapter | undefined
+  }
+
+  /** A supplemented chapter lives on its donor's site; everything else on the book's. */
+  private resolveChapterProvider(userId: string, bookId: string, row: WebBookChapterRow): WebSourceProvider {
     const book = this.db.prepare(
       'SELECT provider_id FROM books WHERE id = ? AND user_id = ?',
     ).get(bookId, userId) as { provider_id: string | null } | undefined
-    // A supplemented chapter lives on its donor's site: resolve its provider per
-    // chapter URL from the supplement row, never from the primary book.
+    // Resolve a supplemented chapter's provider per chapter URL from the supplement
+    // row, never from the primary book.
     const supplement = this.db.prepare(
       `SELECT donor_provider_id FROM web_book_supplements
        WHERE book_id = ? AND user_id = ? AND url = ? AND status = 'active'
@@ -1437,18 +1683,64 @@ export class WebSourceService {
       ? this.resolveSupplementProvider(supplement.donor_provider_id, row.url)
       : this.resolveProvider(book?.provider_id ?? null, row.url)
     if (!provider) throw new UnsupportedWebSourceError(row.url)
-    const text = await this.fetchChapterTextWithRateLimit(provider, row.url)
-    const stored = {
+    return provider
+  }
+
+  private startChapterFlight(
+    fetchKey: string,
+    provider: WebSourceProvider,
+    url: string,
+    mode: ChapterReadMode,
+  ): ChapterFlight {
+    const background = mode.background === true
+    let promote: () => void = () => {}
+    const promoted = new Promise<void>((resolve) => { promote = resolve })
+    const policy: ChapterFetchPolicy = {
+      background,
+      maxWaitMs: background ? null : this.chapterRateLimitWaitMs,
+      waitedMs: 0,
+      promoted,
+      promote,
+      abandonChecks: background ? [mode.isAbandoned ?? (() => false)] : [],
+    }
+    const promise = this.fetchChapterTextWithRateLimit(provider, url, policy).then((text) => ({
       text,
       content_hash: sha256(text),
       fetched_at: this.now(),
+    }))
+    const flight: ChapterFlight = { promise, policy, host: new URL(url).hostname.toLowerCase() }
+    this.chapterFetches.set(fetchKey, flight)
+    // Every caller awaits `promise` itself; this branch only clears the slot.
+    promise.finally(() => {
+      if (this.chapterFetches.get(fetchKey) === flight) this.chapterFetches.delete(fetchKey)
+    }).catch(() => undefined)
+    return flight
+  }
+
+  private joinChapterFlight(flight: ChapterFlight, mode: ChapterReadMode): void {
+    const policy = flight.policy
+    if (!policy.background) return
+    if (mode.background === true) {
+      policy.abandonChecks.push(mode.isAbandoned ?? (() => false))
+      return
     }
+    // A reader must not inherit a background fetch's unbounded cooldown wait.
+    const coolingMs = this.rateLimiter.cooldownRemainingMs(flight.host)
+    if (coolingMs > this.chapterRateLimitWaitMs) throw new WebSourceRateLimitedError(flight.host, coolingMs)
+    policy.background = false
+    policy.maxWaitMs = this.chapterRateLimitWaitMs
+    policy.waitedMs = 0
+    policy.promote()
+  }
+
+  /** Writes the fetched chapter into this book's cache row, unless the manifest dropped its URL meanwhile. */
+  private storeChapter(userId: string, bookId: string, url: string, stored: StoredChapter): StoredChapter {
     const stillCurrent = this.db.prepare(
       `SELECT 1
        FROM web_book_chapters
        WHERE book_id = ? AND user_id = ? AND url = ?
        LIMIT 1`,
-    ).get(bookId, userId, row.url)
+    ).get(bookId, userId, url)
     if (!stillCurrent) return stored
 
     this.db.prepare(
@@ -1463,7 +1755,7 @@ export class WebSourceService {
     ).run(
       bookId,
       userId,
-      row.url,
+      url,
       stored.text,
       stored.content_hash,
       stored.fetched_at,
@@ -1479,10 +1771,12 @@ export class WebSourceService {
   private runBudgeted<T>(
     budget: FetchBudget,
     operation: () => Promise<T>,
+    options: { background?: boolean } = {},
   ): Promise<{ result: T; usage: FetchBudgetUsage }> {
     return runWithFetchBudget(budget, operation, {
       limiter: this.rateLimiter,
       now: this.nowMs,
+      background: options.background === true,
     })
   }
 
@@ -1601,36 +1895,72 @@ export class WebSourceService {
     }
   }
 
+  /**
+   * Fetches one chapter through the host's FIFO lane. A 429 cools the whole host
+   * down (SafeFetchService and this loop both report it to the shared limiter);
+   * the cooldown is waited out here, outside the host lane and outside any fetch
+   * budget, so other requests to the host fail fast or queue instead of stalling
+   * behind this one. Each attempt gets its own chapter budget; attempts that drew
+   * a 429 are capped by `rateLimitMaxRetries`. `policy.maxWaitMs` bounds the total
+   * cooldown wait (null = unbounded). A background fetch also waits for the host's
+   * quota reserve outside the lane, so it never holds the lane while readers queue.
+   */
   private async fetchChapterTextWithRateLimit(
     provider: WebSourceProvider,
     url: string,
+    policy: ChapterFetchPolicy,
   ): Promise<string> {
     const host = new URL(url).hostname.toLowerCase()
-    await this.acquireHostFetchPermit(host)
-    try {
-      // One budget spans every attempt: a budget per attempt would let a chapter
-      // that retries N times spend N+1 times the chapter cap. The retry sleeps run
-      // inside it, so the budget deadline also bounds the whole 429 recovery.
-      const { result } = await this.runBudgeted(this.chapterFetchBudget, async () => {
-        for (let attempt = 0; ; attempt += 1) {
-          try {
-            return await this.withFetchPermit(() => provider.fetchChapterText(url))
-          } catch (error) {
-            if (
-              !(error instanceof WebSourceHttpError)
-              || error.statusCode !== 429
-              || attempt >= this.rateLimitMaxRetries
-            ) {
-              throw error
-            }
-            const fallbackDelay = this.rateLimitRetryBaseMs * (2 ** attempt)
-            await this.sleep(error.retryAfterMs ?? Math.min(5 * 60_000, fallbackDelay))
-          }
+    let rateLimitedAttempts = 0
+    // A cooldown on another host the provider reached (e.g. a pagination host).
+    let otherHostWaitMs = 0
+    for (;;) {
+      throwIfAbandoned(policy)
+      const remainingMs = Math.max(this.rateLimiter.cooldownRemainingMs(host), otherHostWaitMs)
+      otherHostWaitMs = 0
+      if (remainingMs > 0) {
+        if (policy.maxWaitMs !== null && policy.waitedMs + remainingMs > policy.maxWaitMs) {
+          throw new WebSourceRateLimitedError(host, remainingMs)
         }
-      })
-      return result
-    } finally {
-      this.releaseHostFetchPermit(host)
+        await this.sleep(remainingMs)
+        policy.waitedMs += remainingMs
+        throwIfAbandoned(policy)
+      }
+      if (policy.background) {
+        const reserveWaitMs = this.rateLimiter.backgroundDelayMs(host)
+        if (reserveWaitMs > 0) {
+          await Promise.race([this.sleep(reserveWaitMs), policy.promoted])
+          continue
+        }
+      }
+
+      await this.acquireHostFetchPermit(host)
+      try {
+        // Another request may have drawn a 429 (or spent the reserve) while this one queued for the lane.
+        if (this.rateLimiter.cooldownRemainingMs(host) > 0) continue
+        if (policy.background && this.rateLimiter.backgroundDelayMs(host) > 0) continue
+        throwIfAbandoned(policy)
+        const { result } = await this.runBudgeted(
+          this.chapterFetchBudget,
+          () => this.withFetchPermit(() => provider.fetchChapterText(url)),
+          { background: policy.background },
+        )
+        return result
+      } catch (error) {
+        if (error instanceof HostCoolingDownError) {
+          if (error.host !== host) otherHostWaitMs = error.retryAfterMs
+          continue
+        }
+        if (!(error instanceof WebSourceHttpError) || error.statusCode !== 429) throw error
+        // Idempotent when SafeFetchService already penalized this 429.
+        this.rateLimiter.penalize(host, error.retryAfterMs)
+        rateLimitedAttempts += 1
+        if (rateLimitedAttempts > this.rateLimitMaxRetries) {
+          throw new WebSourceRateLimitedError(host, Math.max(this.rateLimiter.cooldownRemainingMs(host), 1_000))
+        }
+      } finally {
+        this.releaseHostFetchPermit(host)
+      }
     }
   }
 
@@ -1678,6 +2008,12 @@ export class WebSourceService {
   }
 }
 
+function throwIfAbandoned(policy: ChapterFetchPolicy): void {
+  if (policy.background && policy.abandonChecks.length > 0 && policy.abandonChecks.every((check) => check())) {
+    throw new ChapterPrefetchAbandonedError()
+  }
+}
+
 /**
  * Budget usage the user should hear about: a truncated parse, or an unusually
  * expensive one. Providers swallow individual recovery failures, so the request
@@ -1688,24 +2024,50 @@ function providerDisplayName(provider: WebSourceProvider): string {
   return declared ?? provider.displayHost ?? provider.providerId
 }
 
-function searchTitleDistance(query: string, title: string): number {
-  const normalize = (value: string) => value.normalize('NFKC').toLocaleLowerCase('zh-TW')
+function normalizeSearchTitle(value: string): string {
+  return value.normalize('NFKC').toLocaleLowerCase('zh-TW')
     .replace(/[\s\p{P}\p{S}]+/gu, '').slice(0, 120)
-  const a = normalize(query)
-  const b = normalize(title)
+}
+
+function searchTitleDistance(query: string, title: string): number {
+  const a = normalizeSearchTitle(query)
+  const b = normalizeSearchTitle(title)
   if (a === b) return 0
   if (b.startsWith(a)) return 1 + (b.length - a.length) / 1000
   if (b.includes(a)) return 2 + (b.length - a.length) / 1000
   // Bounded edit distance ranks misspellings above unrelated provider hits.
-  let previous = Array.from({ length: b.length + 1 }, (_, i) => i)
-  for (let i = 1; i <= a.length; i += 1) {
+  return 3 + editDistance(a, b) / Math.max(1, a.length, b.length)
+}
+
+/**
+ * Sites pad a query with no close match with unrelated books (site-a fills the page
+ * with its catalogue). A hit is kept when some stretch of its title is within an edit
+ * distance of a third of the query (0 = contains it), compared in simplified script so
+ * a simplified-site title still matches a traditional query.
+ */
+function isRelevantSearchHit(query: string, title: string): boolean {
+  const a = normalizeSearchTitle(toSimplifiedQuery(query))
+  const b = normalizeSearchTitle(toSimplifiedQuery(title))
+  if (!a || !b) return false
+  return substringEditDistance(a, b) <= a.length / 3
+}
+
+/** Edit distance from `needle` to its closest substring of `haystack` (Sellers). */
+function substringEditDistance(needle: string, haystack: string): number {
+  // Row 0 is all zeros: a match may start anywhere in the haystack.
+  let previous = new Array<number>(haystack.length + 1).fill(0)
+  for (let i = 1; i <= needle.length; i += 1) {
     const current = [i]
-    for (let j = 1; j <= b.length; j += 1) {
-      current[j] = Math.min(previous[j] + 1, current[j - 1] + 1, previous[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1))
+    for (let j = 1; j <= haystack.length; j += 1) {
+      current[j] = Math.min(
+        previous[j] + 1,
+        current[j - 1] + 1,
+        previous[j - 1] + (needle[i - 1] === haystack[j - 1] ? 0 : 1),
+      )
     }
     previous = current
   }
-  return 3 + previous[b.length] / Math.max(1, a.length, b.length)
+  return Math.min(...previous)
 }
 
 /** The reader lost its stable chapter identity and was clamped by position. */
@@ -1816,7 +2178,7 @@ function describeFetchBudgetUsage(usage: FetchBudgetUsage): string[] {
   return []
 }
 
-const CHAPTER_HEADING_PATTERN = /^第[一二三四五六七八九十百千萬万零〇兩两\d]+[章回節卷部篇]\s*/
+const CHAPTER_HEADING_PATTERN = new RegExp(`^第${CHAPTER_NUMERAL_CLASS}+[章回節卷部篇]\\s*`)
 
 function stripMatchingChapterHeading(metadataTitle: string, fetchedText: string): string {
   const metadataMarker = metadataTitle.trim().match(CHAPTER_HEADING_PATTERN)
@@ -1863,48 +2225,20 @@ function canonicalizeSourceUrl(url: string): string {
 }
 
 function remapChapterPosition(
-  previousChapters: Array<{
-    chapter_index: number
-    url: string
-    chapter_key: string | null
-  }>,
-  nextChapters: ResolvedWebSourceChapter[],
+  previousChapters: ManifestRow[],
+  nextRows: ManifestRow[],
   previousPosition: number,
 ): WebSourceRefreshResult['progressRemap'] {
-  const target = previousChapters.find((chapter) => chapter.chapter_index === previousPosition)
-  if (target?.chapter_key) {
-    const oldKeyCount = previousChapters.filter(
-      (chapter) => chapter.chapter_key === target.chapter_key,
-    ).length
-    const keyMatches = nextChapters.filter(
-      (chapter) => chapter.chapterKey === target.chapter_key,
-    )
-    if (oldKeyCount === 1 && keyMatches.length === 1) {
-      return {
-        previousPosition,
-        newPosition: keyMatches[0].index,
-        matchedBy: 'chapter_key',
-      }
+  const matched = matchChapterIdentity(previousChapters, nextRows, previousPosition, canonicalizeSourceUrl)
+  if (matched) {
+    return {
+      previousPosition,
+      newPosition: matched.chapter.chapter_index,
+      matchedBy: matched.matchedBy,
     }
   }
-  if (target) {
-    const targetUrl = canonicalizeSourceUrl(target.url)
-    const oldUrlCount = previousChapters.filter(
-      (chapter) => canonicalizeSourceUrl(chapter.url) === targetUrl,
-    ).length
-    const urlMatches = nextChapters.filter(
-      (chapter) => canonicalizeSourceUrl(chapter.url) === targetUrl,
-    )
-    if (oldUrlCount === 1 && urlMatches.length === 1) {
-      return {
-        previousPosition,
-        newPosition: urlMatches[0].index,
-        matchedBy: 'source_url',
-      }
-    }
-  }
-  const maxPosition = nextChapters.reduce(
-    (maximum, chapter) => Math.max(maximum, chapter.index),
+  const maxPosition = nextRows.reduce(
+    (maximum, chapter) => Math.max(maximum, chapter.chapter_index),
     0,
   )
   return {

@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os'
 import { initDb } from '../db.js'
 import { buildApp } from '../app.js'
 import type Database from 'better-sqlite3'
-import { reconcileWorks } from '../services/sharedProgress.js'
+import { matchChapterIdentity, reconcileWorks, saveAnchorIfCurrent } from '../services/sharedProgress.js'
 
 const web = (db: Database.Database, id: string, user = 'dev-user', title = ' Same  Story ', names = ['第一章 開始', '第二章 再會'], time = '2026-01-01') => {
   db.prepare(`INSERT INTO books (id,user_id,title,original_filename,file_size,char_count,source_type,manifest_version,created_at,updated_at)
@@ -92,6 +92,11 @@ describe('auto shared reading progress', () => {
     web(db,'d','dev-user','same story',['第一章 甲','第二章 乙','第三章 丙'],'2026-01-05')
     expect((await get(app,'a')).json().preferredBookId).toBe('c')
   })
+  it('does not count a number-only chapter as covering the named chapter of the same number', async () => {
+    web(db,'a','dev-user','Same Story',['第一章 甲','第二章','第三章'])
+    web(db,'b','dev-user','same story',['第一章 甲','第二章 乙'],'2026-01-03')
+    expect((await get(app,'a')).json().preferredBookId).toBe('b')
+  })
   it('automatically ranks new works even when the database was upgraded from an old preference schema', async () => {
     db.prepare('ALTER TABLE reading_works DROP COLUMN preferred_manual').run()
     db.prepare('ALTER TABLE reading_works ADD COLUMN preferred_manual INTEGER NOT NULL DEFAULT 1').run()
@@ -140,6 +145,31 @@ describe('auto shared reading progress', () => {
     expect(db.prepare('SELECT anchor_book_id FROM reading_works').get()).toEqual({anchor_book_id:'a'})
     expect(db.prepare('SELECT * FROM reading_progress ORDER BY book_id').all()).toEqual(before)
   })
+  it('keeps the work position when a joining record was saved at the same time', async () => {
+    web(db,'a'); legacy(db,'a',1,'dev-user','2026-01-07')
+    expect((await get(app,'a')).json().sharedProgress).toMatchObject({kind:'mapped',positionValue:1})
+    web(db,'c','dev-user','same story',['第一章 開始','第二章 再會'],'2026-01-08'); legacy(db,'c',0,'dev-user','2026-01-07')
+    expect((await get(app,'c')).json().sharedProgress).toMatchObject({kind:'mapped',positionValue:1})
+    expect(db.prepare('SELECT anchor_book_id,chapter_index FROM reading_works').get()).toEqual({anchor_book_id:'a',chapter_index:1})
+  })
+  it('does not map across editions by a chapter name that repeats in the target', async () => {
+    web(db,'a'); web(db,'b','dev-user','same story',['第一章 開始','第二章 再會','第二章 再會'],'2026-01-03'); legacy(db,'a',1)
+    expect((await get(app,'a')).json().sharedProgress).toMatchObject({kind:'mapped',positionValue:1})
+    expect((await get(app,'b')).json().sharedProgress).toMatchObject({kind:'unmapped',reason:'ambiguous'})
+  })
+  it('does not map across editions whose chapter order disagrees around the position', async () => {
+    web(db,'a','dev-user','Same',['第一章 甲','第二章 乙','第三章 丙'])
+    web(db,'b','dev-user','same',['第二章 乙','第一章 甲','第三章 丙'],'2026-01-03'); legacy(db,'a',1)
+    expect((await get(app,'a')).json().sharedProgress).toMatchObject({kind:'mapped',positionValue:1})
+    expect((await get(app,'b')).json().sharedProgress).toMatchObject({kind:'unmapped',reason:'order'})
+  })
+  it('clears the work position when a leaving anchor edition maps to none of the editions left', async () => {
+    web(db,'a'); web(db,'b','dev-user','Same Story',['第一章 開始','第三章 別處']); web(db,'target','dev-user','Other Story')
+    legacy(db,'a',1)
+    expect((await get(app,'a')).json().sharedProgress).toMatchObject({kind:'mapped',positionValue:1})
+    expect((await app.inject({method:'PATCH',url:'/api/books/a',payload:{title:'Other Story'}})).statusCode).toBe(200)
+    expect((await get(app,'b')).json().sharedProgress).toEqual({kind:'empty'})
+  })
   it('no longer accepts a pick among old per-book records', async () => {
     web(db,'a'); web(db,'b'); legacy(db,'a',0); legacy(db,'b',1)
     const shown = (await get(app,'a')).json()
@@ -150,7 +180,7 @@ describe('auto shared reading progress', () => {
   })
   it('rejects delayed revision and stale manifest writes without changing canonical or snapshots', async () => {
     web(db,'a'); web(db,'b'); const before = await get(app,'a')
-    const payload = {positionType:'chapter_index',positionValue:1,chapterProgress:0.5,manifestVersion:1,expectedRevision:0,expectedWorkId:before.json().workId}
+    const payload = {positionType:'chapter_index',positionValue:1,chapterProgress:0.5,chapterOffset:3,manifestVersion:1,expectedRevision:0,expectedWorkId:before.json().workId}
     const saved = await app.inject({method:'POST',url:'/api/books/a/shared-progress',payload})
     expect(saved.statusCode).toBe(200)
     expect(saved.json().revision).toBe(1)
@@ -295,6 +325,17 @@ describe('auto shared reading progress', () => {
     expect(moved).toMatchObject({workId:initial.workId,sharedProgress:{kind:'mapped',positionValue:1}})
     expect(moved.revision).toBeGreaterThan(initial.revision)
     expect(db.prepare('SELECT * FROM reading_progress WHERE book_id=?').get('a')).toBeDefined()
+  })
+  it('gives the in-chapter offset only to the edition the canonical position was saved from', async () => {
+    web(db,'a'); web(db,'b')
+    const initial=(await get(app,'a')).json()
+    expect((await app.inject({method:'POST',url:'/api/books/a/shared-progress',payload:{
+      positionType:'chapter_index',positionValue:1,chapterProgress:0.4,chapterOffset:7,
+      manifestVersion:1,expectedRevision:initial.revision,expectedWorkId:initial.workId}})).statusCode).toBe(200)
+    expect((await get(app,'a')).json().sharedProgress).toMatchObject({kind:'mapped',positionValue:1,chapterProgress:0.4,chapterOffset:7})
+    const sibling=(await get(app,'b')).json().sharedProgress
+    expect(sibling).toMatchObject({kind:'mapped',positionValue:1,chapterProgress:0.4})
+    expect(sibling).not.toHaveProperty('chapterOffset')
   })
   it('keeps a canonical anchor mapped after a same-work rename while invalidating stale progress saves', async () => {
     web(db,'a'); web(db,'b','dev-user','same story',['序言','第一章 開始','第二章 再會'])
@@ -527,7 +568,8 @@ describe('auto shared reading progress', () => {
     web(db,'a'); const current=(await get(app,'a')).json()
     const base={positionType:'chapter_index',positionValue:1,manifestVersion:1,expectedRevision:0,expectedWorkId:current.workId}
     for (const payload of [{...base,positionValue:9},{...base,positionValue:-1},{...base,positionValue:0.5},{...base,chapterProgress:1.5},
-      {...base,chapterProgress:'x'},{...base,chapterOffset:-2},{...base,positionType:'paragraph_index'}]) {
+      {...base,chapterProgress:'x'},{...base,chapterOffset:-2},{...base,positionType:'paragraph_index'},
+      {...base,chapterProgress:0.4},{...base,chapterOffset:7}]) {
       expect((await app.inject({method:'POST',url:'/api/books/a/shared-progress',payload})).statusCode).toBe(400)
     }
     expect((await get(app,'a')).json()).toMatchObject({revision:0,sharedProgress:{kind:'empty'}})
@@ -553,7 +595,7 @@ describe('auto shared reading progress', () => {
     const oldClient = (id: string, positionValue: number, chapterProgress: number) => app.inject({method:'POST',url:`/api/books/${id}/progress`,
       payload:{positionType:'chapter_index',positionValue,chapterOffset:1,chapterProgress}})
     const save = (id: string, workId: string, expectedRevision: number, positionValue = 0) => app.inject({method:'POST',url:`/api/books/${id}/shared-progress`,
-      payload:{positionType:'chapter_index',positionValue,chapterProgress:0.05,manifestVersion:1,expectedRevision,expectedWorkId:workId}})
+      payload:{positionType:'chapter_index',positionValue,chapterProgress:0.05,chapterOffset:1,manifestVersion:1,expectedRevision,expectedWorkId:workId}})
     const revision = () => (db.prepare('SELECT revision FROM reading_works').get() as {revision:number}).revision
     it('keeps the revision stable across repeated reads after adopting old-client rows', async () => {
       web(db,'a'); web(db,'b'); await oldClient('a',0,0.1); await oldClient('b',1,0.1)
@@ -606,7 +648,7 @@ describe('auto shared reading progress', () => {
     const save = async (id: string, positionValue: number, manifestVersion: number) => {
       const current = (await get(app,id)).json()
       return app.inject({method:'POST',url:`/api/books/${id}/shared-progress`,payload:{
-        positionType:'chapter_index',positionValue,manifestVersion,chapterProgress:0.5,
+        positionType:'chapter_index',positionValue,manifestVersion,chapterProgress:0.5,chapterOffset:3,
         expectedRevision:current.revision,expectedWorkId:current.workId}})
     }
 
@@ -735,5 +777,139 @@ describe('auto shared reading progress', () => {
       expect((await app.inject({method:'PATCH',url:'/api/books/t',payload:{title:'大奉打更人'}})).statusCode).toBe(200)
       expect((await get(app,'t')).json().sharedProgress).toMatchObject({kind:'mapped',positionValue:1})
     })
+  })
+
+  describe('rows written by each progress statement', () => {
+    const iso = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/
+    const workRow = (bookId: string) => db.prepare(`SELECT w.anchor_book_id,w.anchor_manifest_version,w.chapter_index,w.chapter_title,
+      w.chapter_progress,w.chapter_offset,w.revision,w.updated_at FROM reading_works w
+      JOIN reading_work_members m ON m.work_id=w.id AND m.user_id=w.user_id WHERE m.book_id=?`).get(bookId) as Record<string, unknown>
+    const progressRow = (bookId: string) => db.prepare(`SELECT position_type,position_value,chapter_progress,chapter_offset,updated_at
+      FROM reading_progress WHERE user_id='dev-user' AND book_id=?`).get(bookId)
+    const record = (id: string, position: number, progress: number, offset: number, updatedAt: string) => db.prepare(`INSERT INTO reading_progress
+      (user_id,book_id,position_type,position_value,chapter_progress,chapter_offset,updated_at) VALUES ('dev-user',?,'chapter_index',?,?,?,?)`)
+      .run(id,position,progress,offset,updatedAt)
+    const save = async (id: string, positionValue: number, manifestVersion: number, anchor: {chapterProgress?:number;chapterOffset?:number} = {}) => {
+      const current = (await get(app,id)).json()
+      return app.inject({method:'POST',url:`/api/books/${id}/shared-progress`,payload:{positionType:'chapter_index',positionValue,
+        manifestVersion,...anchor,expectedRevision:current.revision,expectedWorkId:current.workId}})
+    }
+
+    it('adopting a joining book copies its record into the work anchor, one revision per adoption', async () => {
+      web(db,'a'); web(db,'b'); record('a',1,0.375,11,'2026-01-07')
+      await get(app,'a')
+      expect(workRow('a')).toEqual({anchor_book_id:'a',anchor_manifest_version:1,chapter_index:1,chapter_title:'第二章 再會',
+        chapter_progress:0.375,chapter_offset:11,revision:1,updated_at:'2026-01-07'})
+      // A newer record from a book joining later replaces the anchor.
+      web(db,'c'); record('c',0,0.625,22,'2026-01-09')
+      await get(app,'a')
+      expect(workRow('a')).toEqual({anchor_book_id:'c',anchor_manifest_version:1,chapter_index:0,chapter_title:'第一章 開始',
+        chapter_progress:0.625,chapter_offset:22,revision:2,updated_at:'2026-01-09'})
+    })
+
+    it('a shared save writes the whole anchor with a fresh time; a stale revision or manifest is refused before any write', async () => {
+      web(db,'a'); web(db,'b')
+      expect((await save('a',1,1,{chapterProgress:0.5,chapterOffset:3})).statusCode).toBe(200)
+      const saved = workRow('a')
+      expect(saved).toMatchObject({anchor_book_id:'a',anchor_manifest_version:1,chapter_index:1,chapter_title:'第二章 再會',
+        chapter_progress:0.5,chapter_offset:3,revision:1})
+      expect(saved.updated_at).toMatch(iso)
+      const work = (await get(app,'a')).json()
+      const stale = {positionType:'chapter_index',positionValue:0,manifestVersion:1,expectedWorkId:work.workId}
+      expect((await app.inject({method:'POST',url:'/api/books/a/shared-progress',payload:{...stale,expectedRevision:0}})).statusCode).toBe(409)
+      expect((await app.inject({method:'POST',url:'/api/books/b/shared-progress',payload:{...stale,expectedRevision:1,manifestVersion:2}})).statusCode).toBe(409)
+      expect(workRow('a')).toEqual(saved)
+      expect((await save('b',0,1)).statusCode).toBe(200)
+      expect(workRow('a')).toMatchObject({anchor_book_id:'b',anchor_manifest_version:1,chapter_index:0,chapter_title:'第一章 開始',
+        chapter_progress:null,chapter_offset:null,revision:2})
+      expect(db.prepare('SELECT * FROM reading_progress').all()).toEqual([])
+    })
+
+    it('the shared-save statement itself refuses a moved revision or a moved anchor manifest', async () => {
+      web(db,'a'); web(db,'b')
+      const {workId} = (await get(app,'a')).json()
+      const anchor = {bookId:'a',manifestVersion:1,chapterIndex:1,chapterTitle:'第二章 再會',chapterProgress:0.5,chapterOffset:3,
+        updatedAt:'2026-03-02T00:00:00.000Z'}
+      const before = workRow('a')
+      expect(saveAnchorIfCurrent(db,'dev-user',workId,1,anchor)).toBe(false)
+      expect(saveAnchorIfCurrent(db,'dev-user',workId,0,{...anchor,manifestVersion:2})).toBe(false)
+      expect(saveAnchorIfCurrent(db,'other-user',workId,0,anchor)).toBe(false)
+      expect(workRow('a')).toEqual(before)
+      expect(saveAnchorIfCurrent(db,'dev-user',workId,0,anchor)).toBe(true)
+      expect(workRow('a')).toEqual({anchor_book_id:'a',anchor_manifest_version:1,chapter_index:1,chapter_title:'第二章 再會',
+        chapter_progress:0.5,chapter_offset:3,revision:1,updated_at:'2026-03-02T00:00:00.000Z'})
+    })
+
+    it('a rename merge writes the leaving book a record at the work time: anchor keeps its offset, overwriting an old row', async () => {
+      web(db,'a'); web(db,'target','dev-user','Other Story'); record('a',0,0.25,4,'2026-01-02')
+      await get(app,'target')
+      expect((await save('a',1,1,{chapterProgress:0.5,chapterOffset:3})).statusCode).toBe(200)
+      stamp((await get(app,'a')).json().workId,'2026-03-02T00:00:00.000Z')
+      expect((await app.inject({method:'PATCH',url:'/api/books/a',payload:{title:'Other Story'}})).statusCode).toBe(200)
+      expect(progressRow('a')).toEqual({position_type:'chapter_index',position_value:1,chapter_progress:0.5,chapter_offset:3,
+        updated_at:'2026-03-02T00:00:00.000Z'})
+      expect(db.prepare(`SELECT COUNT(*) n FROM reading_progress WHERE book_id='a'`).get()).toEqual({n:1})
+    })
+
+    it('a rename merge of a non-anchor book inserts its mapped record without an offset', async () => {
+      web(db,'a'); web(db,'b','dev-user','Same Story',['序言','第一章 開始','第二章 再會']); web(db,'target','dev-user','Other Story')
+      await get(app,'target')
+      expect((await save('a',1,1,{chapterProgress:0.5,chapterOffset:3})).statusCode).toBe(200)
+      stamp((await get(app,'a')).json().workId,'2026-03-02T00:00:00.000Z')
+      expect(progressRow('b')).toBeUndefined()
+      expect((await app.inject({method:'PATCH',url:'/api/books/b',payload:{title:'Other Story'}})).statusCode).toBe(200)
+      expect(progressRow('b')).toEqual({position_type:'chapter_index',position_value:2,chapter_progress:0.5,chapter_offset:null,
+        updated_at:'2026-03-02T00:00:00.000Z'})
+    })
+
+    it('deleting the last web edition writes the TXT its mapped record without an offset, overwriting an old row', async () => {
+      web(db,'w','dev-user',' Same  Story ',['序章 楔子','第一章 開始','第二章 再會']); txt(db,'t'); record('t',0,0.25,4,'2026-01-02')
+      expect((await save('w',2,1,{chapterProgress:0.5,chapterOffset:3})).statusCode).toBe(200)
+      stamp((await get(app,'w')).json().workId,'2026-03-02T00:00:00.000Z')
+      expect((await app.inject({method:'DELETE',url:'/api/books/w'})).statusCode).toBe(200)
+      expect(progressRow('t')).toEqual({position_type:'chapter_index',position_value:1,chapter_progress:0.5,chapter_offset:null,
+        updated_at:'2026-03-02T00:00:00.000Z'})
+      expect(db.prepare('SELECT COUNT(*) n FROM reading_progress').get()).toEqual({n:1})
+    })
+
+    it('renaming the last web edition away writes the anchoring TXT its own record with its offset', async () => {
+      web(db,'w','dev-user',' Same  Story ',['第一章 開始','第二章 再會']); txt(db,'t')
+      expect((await save('t',1,0,{chapterProgress:0.5,chapterOffset:3})).statusCode).toBe(200)
+      stamp((await get(app,'t')).json().workId,'2026-03-02T00:00:00.000Z')
+      expect(progressRow('t')).toBeUndefined()
+      expect((await app.inject({method:'PATCH',url:'/api/books/w',payload:{title:'Elsewhere'}})).statusCode).toBe(200)
+      await app.inject({method:'GET',url:'/api/books'})
+      expect(progressRow('t')).toEqual({position_type:'chapter_index',position_value:1,chapter_progress:0.5,chapter_offset:3,
+        updated_at:'2026-03-02T00:00:00.000Z'})
+      expect(progressRow('w')).toBeUndefined()
+    })
+  })
+})
+
+describe('matchChapterIdentity', () => {
+  const row = (chapter_index: number, url: string, chapter_key: string | null) => ({ chapter_index, title: `第${chapter_index + 1}章`, url, chapter_key })
+  const strict = (url: string) => {
+    const parsed = new URL(url)
+    parsed.hash = ''
+    return parsed.toString()
+  }
+
+  it('matches by a unique key without normalising any URL, so a legacy unparsable URL cannot throw', () => {
+    const previous = [row(0, 'bad', 'k0'), row(1, 'https://s.test/1', 'k1')]
+    const next = [row(0, 'https://s.test/0', 'k0'), row(1, 'https://s.test/1', 'k1')]
+    expect(matchChapterIdentity(previous, next, 0, strict)).toEqual({ chapter: next[0], matchedBy: 'chapter_key' })
+  })
+
+  it('falls back to a unique normalised URL, and compares raw URLs by default', () => {
+    const previous = [row(0, 'https://s.test/0#old', null)]
+    const next = [row(3, 'https://s.test/0', null)]
+    expect(matchChapterIdentity(previous, next, 0, strict)).toEqual({ chapter: next[0], matchedBy: 'source_url' })
+    expect(matchChapterIdentity(previous, next, 0)).toBeNull()
+  })
+
+  it('does not match a key or URL that is not unique in both manifests', () => {
+    const previous = [row(0, 'https://s.test/0', 'k'), row(1, 'https://s.test/1', 'k')]
+    const next = [row(0, 'https://s.test/0', 'k'), row(1, 'https://s.test/0', 'k')]
+    expect(matchChapterIdentity(previous, next, 0)).toBeNull()
   })
 })

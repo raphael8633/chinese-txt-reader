@@ -1,7 +1,41 @@
-import type { Book, WebSourceChapterWindow } from './api.js'
-import { AuthExpiredError } from './api.js'
-import { db } from './db.js'
+import type { Book, Chapter, WebSourceChapterContent, WebSourceChapterWindow } from './api.js'
+import { db, type LocalWebChapter } from './db.js'
+import { AuthExpiredError, SourceBusyError } from './errors.js'
 import { toLocalBook } from './offline.js'
+
+/**
+ * The cached chapter rows that still belong to this table of contents: the row's
+ * index is listed, and when the listed chapter has a sourceUrl, the row's matches it.
+ */
+export function compatibleCachedWebChapters(
+  rows: LocalWebChapter[],
+  chapters: Pick<Chapter, 'index' | 'sourceUrl'>[],
+): LocalWebChapter[] {
+  const chapterByIndex = new Map(chapters.map(chapter => [chapter.index, chapter]))
+  return rows.filter((row) => {
+    const manifestChapter = chapterByIndex.get(row.chapterIndex)
+    return manifestChapter !== undefined
+      && (!manifestChapter.sourceUrl || manifestChapter.sourceUrl === row.sourceUrl)
+  })
+}
+
+/** The webChapterCache rows for one fetched chapter window. */
+export function toLocalWebChapters(
+  bookId: string,
+  chapters: WebSourceChapterContent[],
+  cachedAt: string,
+): LocalWebChapter[] {
+  return chapters.map((chapter) => ({
+    bookId,
+    chapterIndex: chapter.index,
+    title: chapter.title,
+    sourceUrl: chapter.sourceUrl,
+    sourceTimestamp: chapter.sourceTimestamp,
+    contentHash: chapter.contentHash,
+    text: chapter.text,
+    cachedAt,
+  }))
+}
 
 export type WebDownloadStatus =
   | 'running'
@@ -19,19 +53,118 @@ export interface WebDownloadState {
   startChapterIndex?: number
   refreshExisting?: boolean
   missingOnly?: boolean
+  /** Epoch ms of the next automatic retry; set only while waiting for it. */
+  waitingUntil?: number
+  waitReason?: WebDownloadWaitReason
 }
 
+export type WebDownloadWaitReason = 'source-busy' | 'retry'
+
 type FetchChapter = (chapterIndex: number) => Promise<WebSourceChapterWindow>
+
+/** Hashes of chapters `center` .. `center + after` as the server now serves them; server cache only. */
+export type FetchChapterHashes = (center: number, after: number) => Promise<{
+  chapters: Array<{ index: number; contentHash: string; sourceUrl?: string }>
+}>
+
+/** Widest window one hash or cached-only request may cover (the server caps each side at 100). */
+const HASH_WINDOW_AFTER = 100
+
+/**
+ * Device rows in `from` .. `to` whose text the server now serves differently, e.g. after
+ * cross-source missing-text repair filled it in. Rows without a stored hash are left alone.
+ */
+async function changedDeviceIndices(
+  rows: LocalWebChapter[],
+  fetchHashes: FetchChapterHashes,
+  from: number,
+  to: number,
+): Promise<Set<number>> {
+  const local = new Map(rows
+    .filter(row => row.chapterIndex >= from && row.chapterIndex <= to && row.contentHash)
+    .map(row => [row.chapterIndex, row]))
+  const changed = new Set<number>()
+  if (local.size === 0) return changed
+  for (let center = from; center <= to; center += HASH_WINDOW_AFTER + 1) {
+    const { chapters } = await fetchHashes(center, Math.min(HASH_WINDOW_AFTER, to - center))
+    for (const served of chapters) {
+      const row = local.get(served.index)
+      if (!row || row.contentHash === served.contentHash) continue
+      if (served.sourceUrl && row.sourceUrl && served.sourceUrl !== row.sourceUrl) continue
+      changed.add(served.index)
+    }
+  }
+  return changed
+}
+
+/**
+ * Brings device chapters in `range` up to the text the server now serves. Only rows whose
+ * served hash changed are refetched, from the server cache. Returns the updated indices.
+ */
+export async function revalidateWebChapters(
+  book: Book,
+  range: { from: number; to: number },
+  fetch: { fetchHashes: FetchChapterHashes; fetchCachedWindow: FetchChapter },
+): Promise<number[]> {
+  const rows = compatibleCachedWebChapters(
+    await db.webChapterCache.where('bookId').equals(book.id).toArray(),
+    book.chapters ?? [],
+  )
+  const changed = await changedDeviceIndices(rows, fetch.fetchHashes, Math.max(0, range.from), range.to)
+  if (changed.size === 0) return []
+  const updated: number[] = []
+  const pending = [...changed].sort((a, b) => a - b)
+  while (pending.length > 0) {
+    const { chapters } = await fetch.fetchCachedWindow(pending[0])
+    const fresh = chapters.filter(chapter => changed.has(chapter.index))
+    if (fresh.length > 0) {
+      await db.webChapterCache.bulkPut(toLocalWebChapters(book.id, fresh, new Date().toISOString()))
+      updated.push(...fresh.map(chapter => chapter.index))
+    }
+    const covered = pending[0] + CACHED_DOWNLOAD_WINDOW - 1
+    while (pending.length > 0 && pending[0] <= covered) pending.shift()
+  }
+  return updated.sort((a, b) => a - b)
+}
+
+export interface WebDownloadPrefetch {
+  /** Asks the server to keep fetching from `fromIndex` to the end of the book. */
+  start: (fromIndex: number) => Promise<void>
+  cancel: () => Promise<void>
+}
 
 export interface WebDownloadOptions {
   startChapterIndex?: number
   refreshExisting?: boolean
   missingOnly?: boolean
+  /** Used only for full and ranged downloads; refresh and missing-only skip it. */
+  prefetch?: WebDownloadPrefetch
+  /**
+   * Reads chapters `index` .. `index + CACHED_DOWNLOAD_WINDOW - 1` that the server
+   * already holds, without touching the source site. Chapters it does not return
+   * go through `fetchChapter`. A refresh never uses it.
+   */
+  fetchCachedWindow?: FetchChapter
+  /** Lets a resumed download refetch device chapters whose served text has changed since. */
+  fetchChapterHashes?: FetchChapterHashes
 }
+
+/** Chapters one server-cache-only request covers; requests to our own server need no pacing. */
+export const CACHED_DOWNLOAD_WINDOW = 100
 
 interface InternalRecord extends WebDownloadState {
   cancel: boolean
+  /** Ends the pending retry wait early; resolves it with `false`. */
+  stopWaiting?: () => void
+  /** Settles once the server prefetch request has; cancel is sent after it. */
+  prefetchStarted?: Promise<void>
+  prefetchCancel?: () => Promise<void>
 }
+
+const SOURCE_BUSY_MIN_WAIT_MS = 1_000
+const SOURCE_BUSY_MAX_WAIT_MS = 600_000
+const MAX_CONSECUTIVE_SOURCE_BUSY = 20
+const RETRY_DELAYS_MS = [5_000, 15_000, 45_000]
 
 const records = new Map<string, InternalRecord>()
 let snapshot: ReadonlyMap<string, WebDownloadState> = new Map()
@@ -49,6 +182,8 @@ function rebuildSnapshot(): void {
       startChapterIndex: record.startChapterIndex,
       refreshExisting: record.refreshExisting,
       missingOnly: record.missingOnly,
+      waitingUntil: record.waitingUntil,
+      waitReason: record.waitReason,
     })
   }
   snapshot = next
@@ -75,6 +210,10 @@ export function getDownloadState(bookId: string): WebDownloadState | undefined {
 // Test-only: drop all manager state. Module-level state otherwise leaks across
 // tests and pollutes the singleton snapshot returned by useSyncExternalStore.
 export function __resetWebDownloadsForTests(): void {
+  for (const record of records.values()) {
+    record.cancel = true
+    record.stopWaiting?.()
+  }
   records.clear()
   rebuildSnapshot()
 }
@@ -92,7 +231,92 @@ export function cancelWebBookDownload(bookId: string): void {
   if (!record || record.status !== 'running') return
   record.cancel = true
   record.status = 'cancelled'
+  record.stopWaiting?.()
+  clearWaiting(record)
+  const { prefetchStarted, prefetchCancel } = record
+  if (prefetchStarted && prefetchCancel) {
+    // Send DELETE only after POST settles so the server cannot see them reversed.
+    void prefetchStarted.then(() => prefetchCancel()).catch(() => undefined)
+  }
   notify()
+}
+
+function clearWaiting(record: InternalRecord): void {
+  record.waitingUntil = undefined
+  record.waitReason = undefined
+}
+
+/** Resolves `true` when the delay elapses, `false` when the download is cancelled first. */
+function waitBeforeRetry(
+  record: InternalRecord,
+  delayMs: number,
+  reason: WebDownloadWaitReason,
+): Promise<boolean> {
+  record.waitingUntil = Date.now() + delayMs
+  record.waitReason = reason
+  notify()
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      record.stopWaiting = undefined
+      resolve(true)
+    }, delayMs)
+    record.stopWaiting = () => {
+      clearTimeout(timer)
+      record.stopWaiting = undefined
+      resolve(false)
+    }
+  })
+}
+
+function clampSourceBusyWait(retryAfterMs: number): number {
+  if (!Number.isFinite(retryAfterMs)) return SOURCE_BUSY_MIN_WAIT_MS
+  return Math.min(SOURCE_BUSY_MAX_WAIT_MS, Math.max(SOURCE_BUSY_MIN_WAIT_MS, retryAfterMs))
+}
+
+interface RetryStreaks {
+  sourceBusy: number
+  failures: number
+}
+
+/**
+ * Fetches one window, waiting and retrying on source throttling (up to 20
+ * consecutive busy replies) and on other failures (5s/15s/45s). Session expiry
+ * is never retried. Returns `null` when the download is cancelled meanwhile.
+ */
+async function fetchWindowWithRetry(
+  record: InternalRecord,
+  fetchChapter: FetchChapter,
+  chapterIndex: number,
+  streaks: RetryStreaks,
+): Promise<WebSourceChapterWindow | null> {
+  for (;;) {
+    try {
+      const response = await fetchChapter(chapterIndex)
+      streaks.sourceBusy = 0
+      streaks.failures = 0
+      return response
+    } catch (e) {
+      if (record.cancel) return null
+      if (e instanceof AuthExpiredError) throw e
+      let delayMs: number
+      let reason: WebDownloadWaitReason
+      if (e instanceof SourceBusyError) {
+        streaks.sourceBusy += 1
+        if (streaks.sourceBusy >= MAX_CONSECUTIVE_SOURCE_BUSY) throw e
+        delayMs = clampSourceBusyWait(e.retryAfterMs)
+        reason = 'source-busy'
+      } else {
+        if (streaks.failures >= RETRY_DELAYS_MS.length) throw e
+        delayMs = RETRY_DELAYS_MS[streaks.failures]
+        streaks.failures += 1
+        reason = 'retry'
+      }
+      const resumed = await waitBeforeRetry(record, delayMs, reason)
+      if (!resumed || record.cancel) return null
+      clearWaiting(record)
+      notify()
+    }
+  }
 }
 
 export async function startWebBookDownload(
@@ -153,20 +377,25 @@ export async function startWebBookDownload(
   records.set(book.id, record)
   notify()
 
-  if (options.missingOnly) {
+  // Chapters already on the device count as done, so a download interrupted by a
+  // closed page resumes where it stopped. Every device row came from the server,
+  // which keeps its copy until the chapter leaves the manifest. A refresh
+  // deliberately starts at zero and replaces them.
+  let deviceIndices = new Set<number>()
+  if (!refreshExisting) {
     try {
       const cached = await db.webChapterCache.where('bookId').equals(book.id).toArray()
       if (record.cancel) return
-      const chapterByIndex = new Map(chapters.map(chapter => [chapter.index, chapter]))
-      const compatibleIndices = new Set(cached.flatMap((row) => {
-        const manifestChapter = chapterByIndex.get(row.chapterIndex)
-        if (!manifestChapter) return []
-        if (manifestChapter.sourceUrl && manifestChapter.sourceUrl !== row.sourceUrl) return []
-        return [row.chapterIndex]
-      }))
-      targetChapters = targetChapters.filter(chapter => !compatibleIndices.has(chapter.index))
-      record.total = targetChapters.length
-      notify()
+      const compatible = compatibleCachedWebChapters(cached, chapters)
+      deviceIndices = new Set(compatible.map(row => row.chapterIndex))
+      if (options.fetchChapterHashes && deviceIndices.size > 0) {
+        // Best effort: without the check, device copies simply count as done.
+        const last = targetChapters[targetChapters.length - 1].index
+        const changed = await changedDeviceIndices(compatible, options.fetchChapterHashes, requestedStart, last)
+          .catch(() => new Set<number>())
+        if (record.cancel) return
+        for (const index of changed) deviceIndices.delete(index)
+      }
     } catch (e) {
       record.status = 'error'
       record.errorMessage = e instanceof Error ? e.message : String(e)
@@ -174,13 +403,17 @@ export async function startWebBookDownload(
       return
     }
   }
+  if (options.missingOnly) {
+    targetChapters = targetChapters.filter(chapter => !deviceIndices.has(chapter.index))
+    record.total = targetChapters.length
+    notify()
+  }
 
   const downloadedAt = new Date().toISOString()
   const targetIndices = new Set(targetChapters.map(chapter => chapter.index))
-  // A device-local IndexedDB row does not prove the shared VPS cache is warm.
-  // Validate every backend window so a completed download guarantees later
-  // devices can reuse the server-side copy without touching the upstream site.
-  const completedTargetIndices = new Set<number>()
+  const completedTargetIndices = new Set(
+    targetChapters.filter(chapter => deviceIndices.has(chapter.index)).map(chapter => chapter.index),
+  )
 
   record.downloaded = completedTargetIndices.size
   notify()
@@ -198,6 +431,37 @@ export async function startWebBookDownload(
     return
   }
 
+  const prefetch = !refreshExisting && options.missingOnly !== true ? options.prefetch : undefined
+  if (prefetch && !record.cancel) {
+    // Best-effort: the server keeps filling its cache even if this tab closes.
+    // Never awaited, and any failure (404 before the backend ships it, network)
+    // is ignored; the chapter loop below does not depend on it.
+    record.prefetchStarted = Promise.resolve()
+      .then(() => prefetch.start(targetChapters[0].index))
+      .then(() => undefined, () => undefined)
+    record.prefetchCancel = prefetch.cancel
+  }
+
+  const fetchCachedWindow = refreshExisting ? undefined : options.fetchCachedWindow
+  /** Highest chapter index the last cached-only request covered. */
+  let cachedCheckedThrough = -1
+  const streaks: RetryStreaks = { sourceBusy: 0, failures: 0 }
+  /** Fetches one window and stores it; `false` when the download was cancelled. */
+  const fetchAndStore = async (fetchWindow: FetchChapter, chapterIndex: number): Promise<boolean> => {
+    const response = await fetchWindowWithRetry(record, fetchWindow, chapterIndex, streaks)
+    if (response === null || record.cancel) return false
+    const cachedAt = new Date().toISOString()
+    if (response.chapters.length > 0) {
+      await db.webChapterCache.bulkPut(toLocalWebChapters(book.id, response.chapters, cachedAt))
+      for (const item of response.chapters) {
+        if (targetIndices.has(item.index)) completedTargetIndices.add(item.index)
+      }
+    }
+    // Count only the requested range.
+    record.downloaded = completedTargetIndices.size
+    notify()
+    return true
+  }
   try {
     for (const chapter of targetChapters) {
       if (record.cancel) {
@@ -207,34 +471,21 @@ export async function startWebBookDownload(
       }
       if (completedTargetIndices.has(chapter.index)) continue
 
-      const response = await fetchChapter(chapter.index)
-      if (record.cancel) {
+      if (fetchCachedWindow && chapter.index > cachedCheckedThrough) {
+        cachedCheckedThrough = chapter.index + CACHED_DOWNLOAD_WINDOW - 1
+        if (!await fetchAndStore(fetchCachedWindow, chapter.index)) {
+          record.status = 'cancelled'
+          notify()
+          return
+        }
+        if (completedTargetIndices.has(chapter.index)) continue
+      }
+
+      if (!await fetchAndStore(fetchChapter, chapter.index)) {
         record.status = 'cancelled'
         notify()
         return
       }
-
-      const cachedAt = new Date().toISOString()
-      if (response.chapters.length > 0) {
-        if (record.cancel) return
-        await db.webChapterCache.bulkPut(response.chapters.map((item) => ({
-          bookId: book.id,
-          chapterIndex: item.index,
-          title: item.title,
-          sourceUrl: item.sourceUrl,
-          sourceTimestamp: item.sourceTimestamp,
-          contentHash: item.contentHash,
-          text: item.text,
-          cachedAt,
-        })))
-        for (const item of response.chapters) {
-          if (targetIndices.has(item.index)) completedTargetIndices.add(item.index)
-        }
-      }
-      // Count only the requested range. A refresh deliberately starts at zero
-      // even when stale rows already exist in IndexedDB.
-      record.downloaded = completedTargetIndices.size
-      notify()
     }
 
     if (completedTargetIndices.size !== targetChapters.length) {
@@ -248,6 +499,8 @@ export async function startWebBookDownload(
     record.downloaded = completedTargetIndices.size
     notify()
   } catch (e) {
+    if (record.cancel) return
+    clearWaiting(record)
     const firstIncomplete = targetChapters.find(
       chapter => !completedTargetIndices.has(chapter.index),
     )

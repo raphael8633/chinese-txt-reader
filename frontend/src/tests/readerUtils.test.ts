@@ -9,10 +9,9 @@ import {
   makeChapterProgress,
   decideProgressMerge,
   preserveParagraphs,
-  mergeHardWrappedParagraphs,
   splitParagraphs,
+  looksHardWrapped,
   stripMatchingChapterHeading,
-  formatChapterTitle,
   formatParagraphForDisplay,
   getChapters,
   getCurrentChapterIndex,
@@ -142,26 +141,6 @@ describe('preserveParagraphs', () => {
   })
 })
 
-describe('mergeHardWrappedParagraphs', () => {
-  it('joins consecutive lines within the same block', () => {
-    expect(mergeHardWrappedParagraphs('一\n二\n三')).toEqual(['一二三'])
-  })
-
-  it('keeps blocks separated by blank lines apart', () => {
-    expect(mergeHardWrappedParagraphs('一\n二\n\n三\n四')).toEqual(['一二', '三四'])
-  })
-
-  it('keeps chapter headings on their own line even within a block', () => {
-    expect(mergeHardWrappedParagraphs('引子\n第一章\n內文一\n內文二'))
-      .toEqual(['引子', '第一章', '內文一內文二'])
-  })
-
-  it('keeps dialogue lines (「『 etc.) as separate paragraphs', () => {
-    expect(mergeHardWrappedParagraphs('「對話」\n旁白一\n旁白二'))
-      .toEqual(['「對話」', '旁白一旁白二'])
-  })
-})
-
 describe('splitParagraphs', () => {
   it('uses preserveParagraphs when merge=false', () => {
     expect(splitParagraphs('一\n二\n三', false)).toEqual(['一', '二', '三'])
@@ -197,6 +176,12 @@ describe('splitParagraphs', () => {
     expect(splitParagraphs(linePerParagraph, 'detect')).toHaveLength(5)
   })
 
+  it('treats text as hard-wrapped only when fewer than 70% of its lines end a sentence', () => {
+    const lines = (ended: number) => Array.from({ length: 10 }, (_, index) => index < ended ? `他走進房間${index}。` : `他走進房間${index}`).join('\n')
+    expect(looksHardWrapped(lines(7))).toBe(false)
+    expect(looksHardWrapped(lines(6))).toBe(true)
+  })
+
   it('merges hard-wrapped lines when detecting and the lines break mid-sentence', () => {
     expect(splitParagraphs(hardWrapped, 'detect')).toEqual([
       '李妙真笑了笑，指着许七安说主办官就是他，为了能暗中调查案子，他途中脱离使团，秘密潜入北境。赵晋再无半点怀疑，激动的抱拳。',
@@ -230,20 +215,6 @@ describe('stripMatchingChapterHeading', () => {
   it('preserves headings when the ordinal is not a safe integer', () => {
     const heading = '第999999999999999999999章 異常資料'
     expect(stripMatchingChapterHeading(heading, heading)).toBe(heading)
-  })
-})
-
-describe('formatChapterTitle', () => {
-  it('separates chapter prefix and name with single space', () => {
-    expect(formatChapterTitle('第一章開端')).toBe('第一章 開端')
-  })
-
-  it('leaves title alone when prefix-only', () => {
-    expect(formatChapterTitle('第一章')).toBe('第一章')
-  })
-
-  it('returns text as-is when not a chapter heading', () => {
-    expect(formatChapterTitle('普通段落')).toBe('普通段落')
   })
 })
 
@@ -445,6 +416,19 @@ describe('decideProgressMerge', () => {
     expect(decide(at(0, { pendingSync: true, syncedPosition: confirmed }), at(10))).toEqual({ kind: 'conflict', reason: 'gap' })
     // A synced row's own position is not a pending edit.
     expect(decide(at(4, { pendingSync: false, syncedPosition: confirmed }), at(6))).toEqual({ kind: 'auto', source: 'server' })
+  })
+
+  it('asks at a gap of exactly 10% and follows the cloud just below it', () => {
+    const decideOver = (chapterCount: number, local: ReturnType<typeof at>, server: ReturnType<typeof at>) => decideProgressMerge({
+      local, server, localChapterIndex: local.positionValue, serverChapterIndex: server.positionValue,
+      chapters: Array.from({ length: chapterCount }, (_, index) => ({ index, title: `第${index + 1}章` })),
+    })
+    // 11 chapters: one chapter apart is a ratio gap of 1/10; 12 chapters: 1/11.
+    expect(decideOver(11, at(0, { pendingSync: false }), at(1))).toEqual({ kind: 'conflict', reason: 'gap' })
+    expect(decideOver(12, at(0, { pendingSync: false }), at(1))).toEqual({ kind: 'auto', source: 'server' })
+    // Within one chapter the in-chapter ratio is compared.
+    expect(decideOver(11, at(3, { chapterProgress: 0 }), at(3, { chapterProgress: 0.1 }))).toEqual({ kind: 'conflict', reason: 'gap' })
+    expect(decideOver(11, at(3, { chapterProgress: 0.05 }), at(3, { chapterProgress: 0.14 }))).toEqual({ kind: 'auto', source: 'server' })
   })
 
   it('keeps the newer record within one chapter below the gap', () => {

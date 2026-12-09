@@ -1,0 +1,259 @@
+{
+  "description": "TXT 段落切分與章節偵測案例：shared/src/textParsing.ts（mergeHardWrappedParagraphs、detectChapters）的 paragraphs 與 chapters 以此為準；frontendChapters、preserveChapterCount 記錄閱讀頁在其上的差異（frontend/src/utils/readerUtils.ts 的 getChapters 無章補「開頭」、保留換行模式只比章數），各附理由。",
+  "cases": [
+    {
+      "name": "indented lines open paragraphs in hard-wrapped text",
+      "text": "　　第一章 開始\n　　他走了\n進來。\n　　她也來了。",
+      "paragraphs": [
+        "第一章 開始",
+        "他走了進來。",
+        "她也來了。"
+      ],
+      "chapters": [
+        {
+          "index": 0,
+          "title": "第一章 開始"
+        }
+      ]
+    },
+    {
+      "name": "blank lines separate blocks; dialogue and headings stay standalone",
+      "text": "第一章\n\n他說：\n「你好。」\n她笑了，\n轉身離開。\n\n第二回　歸來\n正文第一句\n接續。",
+      "paragraphs": [
+        "第一章",
+        "他說：",
+        "「你好。」",
+        "她笑了，轉身離開。",
+        "第二回　歸來",
+        "正文第一句接續。"
+      ],
+      "chapters": [
+        {
+          "index": 0,
+          "title": "第一章"
+        },
+        {
+          "index": 4,
+          "title": "第二回 歸來"
+        }
+      ]
+    },
+    {
+      "name": "heading name spacing is normalised and long titles are cut at 40",
+      "text": "第十二章　　風起\n內容。\n第十三章 很長的章名很長的章名很長的章名很長的章名很長的章名很長的章名很長的章名很長的章名很長的章名很長的章名\n內容。",
+      "paragraphs": [
+        "第十二章　　風起",
+        "內容。",
+        "第十三章 很長的章名很長的章名很長的章名很長的章名很長的章名很長的章名很長的章名很長的章名很長的章名很長的章名",
+        "內容。"
+      ],
+      "chapters": [
+        {
+          "index": 0,
+          "title": "第十二章 風起"
+        },
+        {
+          "index": 2,
+          "title": "第十三章 很長的章名很長的章名很長的章名很長的章名很長的章名很長的章名很長的章名"
+        }
+      ]
+    },
+    {
+      "name": "English chapter headings and quote openers",
+      "text": "Chapter 3 The End\ntext line\n『書名號開頭』\n\"English quote\"\n'single quote'\n後文。",
+      "paragraphs": [
+        "Chapter 3 The End",
+        "text line",
+        "『書名號開頭』",
+        "\"English quote\"",
+        "'single quote'",
+        "後文。"
+      ],
+      "chapters": [
+        {
+          "index": 0,
+          "title": "Chapter 3 The End"
+        }
+      ]
+    },
+    {
+      "name": "traditional 節 headings are chapters",
+      "text": "第一節 開端\n文字。\n第二節 繼續\n文字。",
+      "paragraphs": [
+        "第一節 開端",
+        "文字。",
+        "第二節 繼續",
+        "文字。"
+      ],
+      "chapters": [
+        {
+          "index": 0,
+          "title": "第一節 開端"
+        },
+        {
+          "index": 2,
+          "title": "第二節 繼續"
+        }
+      ]
+    },
+    {
+      "name": "two half-width spaces indent; CRLF line ends",
+      "text": "第一卷 序\r\n  第一段\r\n延續\r\n  第二段\r\n\r\n第二部 終",
+      "paragraphs": [
+        "第一卷 序",
+        "第一段延續",
+        "第二段",
+        "第二部 終"
+      ],
+      "chapters": [
+        {
+          "index": 0,
+          "title": "第一卷 序"
+        },
+        {
+          "index": 3,
+          "title": "第二部 終"
+        }
+      ]
+    },
+    {
+      "name": "arabic ordinals, 篇 and case-insensitive English headings",
+      "text": "第3章 數字\n內容\n第一篇 卷首\n內容\nCHAPTER 2 Upper\n內容",
+      "paragraphs": [
+        "第3章 數字",
+        "內容",
+        "第一篇 卷首",
+        "內容",
+        "CHAPTER 2 Upper",
+        "內容"
+      ],
+      "chapters": [
+        {
+          "index": 0,
+          "title": "第3章 數字"
+        },
+        {
+          "index": 2,
+          "title": "第一篇 卷首"
+        },
+        {
+          "index": 4,
+          "title": "CHAPTER 2 Upper"
+        }
+      ]
+    },
+    {
+      "name": "a heading without a space before its name is normalised",
+      "text": "第一章開始\n內容。",
+      "paragraphs": [
+        "第一章開始",
+        "內容。"
+      ],
+      "chapters": [
+        {
+          "index": 0,
+          "title": "第一章 開始"
+        }
+      ]
+    },
+    {
+      "name": "a single space or tab does not indent; whitespace-only lines do not split blocks",
+      "text": "甲行\n 乙行\n\t丙行\n \n丁行",
+      "paragraphs": [
+        "甲行乙行丙行丁行"
+      ],
+      "chapters": [],
+      "frontendChapters": [
+        {
+          "index": 0,
+          "title": "開頭"
+        }
+      ],
+      "frontendChaptersReason": "前端 getChapters 無章時補一個「開頭」條目讓章節面板不空；後端 detectChapters 回空陣列"
+    },
+    {
+      "name": "a lone CR ends a line",
+      "text": "第一章 甲\r內容\r第二章 乙\r內容",
+      "paragraphs": [
+        "第一章 甲",
+        "內容",
+        "第二章 乙",
+        "內容"
+      ],
+      "chapters": [
+        {
+          "index": 0,
+          "title": "第一章 甲"
+        },
+        {
+          "index": 2,
+          "title": "第二章 乙"
+        }
+      ],
+      "preserveChapterCount": 1,
+      "preserveChapterCountReason": "已知分歧：前端保留換行模式（preserveParagraphs）只以 \\n 切行，單獨的 CR 不算換行，章數少於後端，TXT 共用進度會判定 mismatched"
+    },
+    {
+      "name": "indented headings and dialogue stay standalone before an unindented line",
+      "text": "　　第一章 起\n接續行\n　　「對話」\n接續行",
+      "paragraphs": [
+        "第一章 起",
+        "接續行",
+        "「對話」",
+        "接續行"
+      ],
+      "chapters": [
+        {
+          "index": 0,
+          "title": "第一章 起"
+        }
+      ]
+    },
+    {
+      "name": "three or more line breaks split blocks once",
+      "text": "甲\n\n\n乙",
+      "paragraphs": [
+        "甲",
+        "乙"
+      ],
+      "chapters": [],
+      "frontendChapters": [
+        {
+          "index": 0,
+          "title": "開頭"
+        }
+      ],
+      "frontendChaptersReason": "前端 getChapters 無章時補一個「開頭」條目讓章節面板不空；後端 detectChapters 回空陣列"
+    },
+    {
+      "name": "simplified 节 headings are not chapters (current behaviour; see the it.fails test)",
+      "text": "第一节 开端\n文字。\n第二节 继续\n文字。",
+      "paragraphs": [
+        "第一节 开端文字。第二节 继续文字。"
+      ],
+      "chapters": [],
+      "frontendChapters": [
+        {
+          "index": 0,
+          "title": "開頭"
+        }
+      ],
+      "frontendChaptersReason": "前端 getChapters 無章時補一個「開頭」條目讓章節面板不空；後端 detectChapters 回空陣列"
+    },
+    {
+      "name": "text without headings has no chapters",
+      "text": "沒有章節的文字\n第二行。",
+      "paragraphs": [
+        "沒有章節的文字第二行。"
+      ],
+      "chapters": [],
+      "frontendChapters": [
+        {
+          "index": 0,
+          "title": "開頭"
+        }
+      ],
+      "frontendChaptersReason": "前端 getChapters 無章時補一個「開頭」條目讓章節面板不空；後端 detectChapters 回空陣列"
+    }
+  ]
+}

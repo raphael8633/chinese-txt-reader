@@ -424,7 +424,7 @@ describe('WebSourceService cross-source supplements', () => {
     ] })
     const third = (n: number, title: string): SeedChapter => ({ title, url: `https://xz.test/c/${n}`, key: `xz:/c/${n}` })
     seedBook(db, { id: 'donor-b', providerId: 'xz', host: 'xz.test', chapters: [
-      third(1, '第一章 甲'), third(2, '第2章 新'), third(3, '第二章 乙'), third(4, '第四章 丁'),
+      third(1, '第一章 甲'), third(2, '番外 新'), third(3, '第二章 乙'), third(4, '第四章 丁'),
     ] })
     const service = new WebSourceService({ db, providers: [provider('hj', 'hj.test'), provider('cz', 'cz.test'), provider('xz', 'xz.test')], now: () => NOW })
     pinPrimary(db)
@@ -444,6 +444,105 @@ describe('WebSourceService cross-source supplements', () => {
       primary[0].url, third(2, '').url, primary[1].url, cz(3, '').url, primary[2].url,
     ])
     db.close()
+  })
+
+  it('matches by the book-title-free, numeral-unified key in detection and across donors', async () => {
+    const db = initDb(':memory:')
+    seedBook(db, { id: 'primary', providerId: 'hj', host: 'hj.test', chapters: [
+      hj(1, '第一章 甲'), hj(2, '第二章 夜巡'), hj(3, '第四章 丁'),
+    ] })
+    // The donor carries the book title inside a chapter name; both donors offer the
+    // same missing chapter, one writing 第1桶金 and the other 第一桶金.
+    seedBook(db, { id: 'donor-a', providerId: 'cz', host: 'cz.test', chapters: [
+      cz(1, '第一章 甲'), cz(2, '第二章 大奉打更人夜巡'), cz(3, '第三章 第1桶金'), cz(4, '第四章 丁'),
+    ] })
+    const third = (n: number, title: string): SeedChapter => ({ title, url: `https://xz.test/c/${n}`, key: `xz:/c/${n}` })
+    seedBook(db, { id: 'donor-b', providerId: 'xz', host: 'xz.test', chapters: [
+      third(1, '第一章 甲'), third(2, '第二章 夜巡'), third(3, '第三章 第一桶金'), third(4, '第四章 丁'),
+    ] })
+    const service = new WebSourceService({ db, providers: [provider('hj', 'hj.test'), provider('cz', 'cz.test'), provider('xz', 'xz.test')], now: () => NOW })
+    pinPrimary(db)
+    const preview = await service.previewSupplements('reader', 'primary')
+    expect(preview.ambiguous).toEqual([])
+    expect(preview.candidates.map(candidate => candidate.url)).toEqual([cz(3, '').url])
+    db.close()
+  })
+
+  describe('donor selection and cross-donor gaps', () => {
+    it('takes a same-title web book as donor after trimming, collapsing whitespace and lower-casing both titles', async () => {
+      const db = initDb(':memory:')
+      seedBook(db, { id: 'primary', title: 'The Night Watch', providerId: 'hj', host: 'hj.test', chapters: PRIMARY })
+      seedBook(db, { id: 'donor', title: '  the   NIGHT watch ', providerId: 'cz', host: 'cz.test', chapters: DONOR })
+      const service = new WebSourceService({ db, providers: [provider('hj', 'hj.test'), provider('cz', 'cz.test')], now: () => NOW })
+      reconcileWorks(db, 'reader')
+      db.prepare(`UPDATE reading_works SET preferred_book_id='primary',preferred_manual=1 WHERE user_id='reader'`).run()
+      const preview = await service.previewSupplements('reader', 'primary')
+      expect(preview.donors.map(donor => donor.bookId)).toEqual(['donor'])
+      expect(preview.candidates.map(candidate => candidate.url)).toEqual([DONOR[1].url])
+      db.close()
+    })
+
+    it('never takes an uploaded TXT or a generic-provider book as donor', async () => {
+      const { db, hjProvider, czProvider } = setup()
+      db.prepare(`INSERT INTO books (id,user_id,title,original_filename,file_size,char_count,chapters_json,created_at,updated_at)
+        VALUES ('upload','reader','大奉打更人','up.txt',0,0,?,?,?)`)
+        .run(JSON.stringify([{ index: 0, title: '第一百三十章 甲' }]), NOW, NOW)
+      const gen = (n: number, title: string): SeedChapter => ({ title, url: `https://gen.test/c/${n}`, key: `generic:/c/${n}` })
+      seedBook(db, { id: 'gen', providerId: 'generic', host: 'gen.test', chapters: [
+        gen(1, '第一章 甲'), gen(2, '第一章半 另一個缺章'), gen(3, '第二章 乙'),
+      ] })
+      const service = new WebSourceService({ db, providers: [hjProvider, czProvider, provider('generic', 'gen.test')], now: () => NOW })
+      pinPrimary(db)
+      const preview = await service.previewSupplements('reader', 'primary')
+      expect(preview.donors.map(donor => donor.bookId)).toEqual(['donor'])
+      db.close()
+    })
+
+    it('reports a different chapter a later donor offers in an already claimed gap as conflicting_donors', async () => {
+      const db = initDb(':memory:')
+      seedBook(db, { id: 'primary', providerId: 'hj', host: 'hj.test', chapters: [hj(1, '第一章 甲'), hj(2, '第四章 丁')] })
+      seedBook(db, { id: 'donor-a', providerId: 'cz', host: 'cz.test', chapters: [cz(1, '第一章 甲'), cz(2, '第二章 乙'), cz(3, '第四章 丁')] })
+      const third = (n: number, title: string): SeedChapter => ({ title, url: `https://xz.test/c/${n}`, key: `xz:/c/${n}` })
+      seedBook(db, { id: 'donor-b', providerId: 'xz', host: 'xz.test', chapters: [third(1, '第一章 甲'), third(2, '第三章 丙'), third(3, '第四章 丁')] })
+      const service = new WebSourceService({ db, providers: [provider('hj', 'hj.test'), provider('cz', 'cz.test'), provider('xz', 'xz.test')], now: () => NOW })
+      pinPrimary(db)
+      const preview = await service.previewSupplements('reader', 'primary')
+      expect(preview.candidates.map(candidate => [candidate.donorBookId, candidate.title])).toEqual([['donor-a', '第二章 乙']])
+      expect(preview.ambiguous).toEqual([expect.objectContaining({
+        reason: 'conflicting_donors', donorBookId: 'donor-b', donorTitles: ['第三章 丙'], afterTitle: '第一章 甲',
+      })])
+      db.close()
+    })
+
+    it('reports a candidate whose URL already has an active supplement row outside the manifest as pending_supplement', async () => {
+      const { db, service, hjProvider } = setup()
+      pinPrimary(db)
+      const first = await service.previewSupplements('reader', 'primary')
+      await service.applySupplements('reader', 'primary', { previewToken: first.previewToken, candidateIds: first.candidates.map((c) => c.id) })
+      // The before-anchor comes back under a new chapter key: the row loses its anchor
+      // and stays out of the manifest, while detection still brackets the same URL.
+      hjProvider.parseChapterList = vi.fn().mockResolvedValue({
+        title: '大奉打更人', sourceUrl: 'https://hj.test/book', providerId: 'hj',
+        chapters: [PRIMARY[0], hj(20, PRIMARY[1].title), PRIMARY[2], PRIMARY[3]]
+          .map((chapter, index) => ({ index, title: chapter.title, url: chapter.url, chapterKey: chapter.key })),
+      })
+      await service.refreshFromSource('reader', 'primary')
+      expect(db.prepare('SELECT status FROM web_book_supplements').all()).toEqual([{ status: 'active' }])
+      expect(manifest(db).map((row) => row.url)).not.toContain(DONOR[1].url)
+      const again = await service.previewSupplements('reader', 'primary')
+      expect(again.candidates).toEqual([])
+      expect(again.ambiguous).toEqual(expect.arrayContaining([expect.objectContaining({
+        reason: 'pending_supplement', donorTitles: [DONOR[1].title],
+      })]))
+      db.close()
+    })
+
+    it('keeps looselyMatched audit data out of the preview response', async () => {
+      const { db, service } = setup()
+      pinPrimary(db)
+      expect(await service.previewSupplements('reader', 'primary')).not.toHaveProperty('looselyMatched')
+      db.close()
+    })
   })
 
   it('keeps donor order within one manual gap even when placements arrive reversed', async () => {
@@ -764,6 +863,42 @@ describe('WebSourceService cross-source supplements', () => {
     db.close()
   })
 
+  it('writes books manifest columns and remaps the shared anchor on apply and undo', async () => {
+    const { db, service } = setup({ progress: 1 })
+    pinPrimary(db)
+    db.prepare(`UPDATE books SET updated_at = 'before' WHERE id = 'primary'`).run()
+    db.prepare(`UPDATE reading_works SET anchor_book_id='primary',anchor_manifest_version=1,chapter_index=1,chapter_title=?,
+      chapter_offset=11,revision=1 WHERE user_id='reader' AND title_key='大奉打更人'`).run(PRIMARY[1].title)
+    const bookRow = () => db.prepare(
+      `SELECT paragraph_count, chapters_json, source_url, provider_id, manifest_version, updated_at FROM books WHERE id = 'primary'`,
+    ).get()
+    const anchor = () => db.prepare(
+      `SELECT anchor_book_id, anchor_manifest_version, chapter_index, chapter_title, chapter_offset, revision
+       FROM reading_works WHERE user_id='reader' AND title_key='大奉打更人'`,
+    ).get()
+    const preview = await service.previewSupplements('reader', 'primary')
+    const applied = await service.applySupplements('reader', 'primary', {
+      previewToken: preview.previewToken, candidateIds: preview.candidates.map((c) => c.id),
+    })
+    expect(bookRow()).toEqual({
+      paragraph_count: 5, chapters_json: JSON.stringify(applied.book.chapters), source_url: 'https://hj.test/book',
+      provider_id: 'hj', manifest_version: 2, updated_at: NOW,
+    })
+    expect(applied.book).toMatchObject({ sourceUrl: 'https://hj.test/book', updatedAt: NOW, manifestVersion: 2 })
+    expect(anchor()).toEqual({ anchor_book_id: 'primary', anchor_manifest_version: 2, chapter_index: 2,
+      chapter_title: PRIMARY[1].title, chapter_offset: 11, revision: 2 })
+
+    const undone = await service.undoSupplements('reader', 'primary', applied.batchId)
+    expect(bookRow()).toEqual({
+      paragraph_count: 4, chapters_json: JSON.stringify(undone.book.chapters), source_url: 'https://hj.test/book',
+      provider_id: 'hj', manifest_version: 3, updated_at: NOW,
+    })
+    expect(undone.book.chapters.map((chapter) => chapter.chapterKey)).toEqual(PRIMARY.map((chapter) => chapter.key))
+    expect(anchor()).toEqual({ anchor_book_id: 'primary', anchor_manifest_version: 3, chapter_index: 1,
+      chapter_title: PRIMARY[1].title, chapter_offset: 11, revision: 3 })
+    db.close()
+  })
+
   it('appends trailing 番外 at the end of the book and keeps them there across a refresh', async () => {
     const db = initDb(':memory:')
     const primaryChapters = [hj(1, '第一章 甲'), hj(2, '第二章 乙'), hj(3, '完本感言')]
@@ -810,6 +945,132 @@ describe('WebSourceService cross-source supplements', () => {
       .rejects.toMatchObject({ name: 'UnsupportedWebSourceError' })
     expect(hjProvider.fetchChapterText).not.toHaveBeenCalled()
     expect(generic.fetchChapterText).not.toHaveBeenCalled()
+    db.close()
+  })
+
+  it.each(['apply', 'undo'])('rolls back the whole %s when the book row update fails after the manifest was rewritten', async (operation) => {
+    const { db, service } = setup({ progress: 1 })
+    pinPrimary(db)
+    const preview = await service.previewSupplements('reader', 'primary')
+    const applied = operation === 'undo'
+      ? await service.applySupplements('reader', 'primary', {
+        previewToken: preview.previewToken, candidateIds: preview.candidates.map((c) => c.id),
+      })
+      : null
+    const before = {
+      manifest: manifest(db),
+      supplements: db.prepare('SELECT id, batch_id, status FROM web_book_supplements').all(),
+      book: db.prepare(`SELECT manifest_version, paragraph_count FROM books WHERE id = 'primary'`).get(),
+      progress: progressRow(db),
+    }
+    // Fails the last write in the transaction, after supplement rows and manifest rows changed.
+    db.exec(`CREATE TRIGGER fail_manifest_bump BEFORE UPDATE OF manifest_version ON books
+      BEGIN SELECT RAISE(ABORT, 'manifest bump refused'); END`)
+    const run = operation === 'undo'
+      ? service.undoSupplements('reader', 'primary', applied!.batchId)
+      : service.applySupplements('reader', 'primary', {
+        previewToken: preview.previewToken, candidateIds: preview.candidates.map((c) => c.id),
+      })
+    await expect(run).rejects.toThrow('manifest bump refused')
+    expect({
+      manifest: manifest(db),
+      supplements: db.prepare('SELECT id, batch_id, status FROM web_book_supplements').all(),
+      book: db.prepare(`SELECT manifest_version, paragraph_count FROM books WHERE id = 'primary'`).get(),
+      progress: progressRow(db),
+    }).toEqual(before)
+    db.close()
+  })
+
+  it('drops the cached text of an undone supplement chapter and keeps the primary chapters cache', async () => {
+    const { db, service } = setup()
+    pinPrimary(db)
+    const preview = await service.previewSupplements('reader', 'primary')
+    const applied = await service.applySupplements('reader', 'primary', {
+      previewToken: preview.previewToken, candidateIds: preview.candidates.map((c) => c.id),
+    })
+    await service.readChapterWindow('reader', 'primary', { center: 0, before: 0, after: 1 })
+    const cached = () => db.prepare(`SELECT source_url FROM web_source_chapter_cache WHERE book_id = 'primary' ORDER BY source_url`).all()
+    expect(cached()).toEqual([{ source_url: 'https://cz.test/c/2' }, { source_url: 'https://hj.test/c/1' }])
+    await service.undoSupplements('reader', 'primary', applied.batchId)
+    expect(cached()).toEqual([{ source_url: 'https://hj.test/c/1' }])
+    db.close()
+  })
+
+  it('keeps a supplement out of the manifest with an active warning when the primary gains another chapter in its gap', async () => {
+    const { db, service, hjProvider } = setup()
+    pinPrimary(db)
+    const preview = await service.previewSupplements('reader', 'primary')
+    await service.applySupplements('reader', 'primary', { previewToken: preview.previewToken, candidateIds: preview.candidates.map((c) => c.id) })
+    hjProvider.parseChapterList = vi.fn().mockResolvedValue({
+      title: '大奉打更人', sourceUrl: 'https://hj.test/book', providerId: 'hj',
+      chapters: [PRIMARY[0], hj(9, '第九百章 新章'), ...PRIMARY.slice(1)]
+        .map((chapter, index) => ({ index, title: chapter.title, url: chapter.url, chapterKey: chapter.key })),
+    })
+    const refreshed = await service.refreshFromSource('reader', 'primary')
+    expect(manifest(db).map((row) => row.chapter_key)).toEqual(['hj:/c/1', 'hj:/c/9', 'hj:/c/2', 'hj:/c/3', 'hj:/c/4'])
+    const warning = refreshed.warnings?.find((text) => text.includes('第133章 夜談（為盟主“A狼老師”加更）'))
+    expect(warning).toContain('原插入位置前後已出現其他章節')
+    expect(warning).toContain('暫未補入')
+    expect(db.prepare('SELECT status FROM web_book_supplements').all()).toEqual([{ status: 'active' }])
+    db.close()
+  })
+
+  it.each([
+    ['URL', { title: '第九百章 別名', url: 'https://cz.test/c/2', key: 'hj:/c/900' }],
+    ['chapter key', { title: '第九百章 別名', url: 'https://hj.test/c/900', key: 'cz:/c/2' }],
+  ])('retires a supplement when the refreshed primary carries its %s, even under another name elsewhere', async (_label, same) => {
+    const { db, service, hjProvider } = setup()
+    pinPrimary(db)
+    const preview = await service.previewSupplements('reader', 'primary')
+    await service.applySupplements('reader', 'primary', { previewToken: preview.previewToken, candidateIds: preview.candidates.map((c) => c.id) })
+    hjProvider.parseChapterList = vi.fn().mockResolvedValue({
+      title: '大奉打更人', sourceUrl: 'https://hj.test/book', providerId: 'hj',
+      chapters: [...PRIMARY, same].map((chapter, index) => ({ index, title: chapter.title, url: chapter.url, chapterKey: chapter.key })),
+    })
+    const refreshed = await service.refreshFromSource('reader', 'primary')
+    expect(manifest(db).map((row) => row.chapter_key)).toEqual([...PRIMARY.map((chapter) => chapter.key), same.key])
+    expect(refreshed.debugMessages?.join('\n')).toContain('來源已含此章（「第九百章 別名」）')
+    expect(db.prepare('SELECT status FROM web_book_supplements').all()).toEqual([{ status: 'retired' }])
+    db.close()
+  })
+
+  it('rejects a manual position outside the previewed manifest or next to an active supplement without writing', async () => {
+    const { db, service } = setup()
+    pinPrimary(db)
+    const first = await service.previewSupplements('reader', 'primary')
+    await service.applySupplements('reader', 'primary', { previewToken: first.previewToken, candidateIds: first.candidates.map((c) => c.id) })
+    // Manifest now: 0 甲, 1 夜談 (supplement), 2 乙, 3 吃了師兄, 4 丁.
+    const preview = await service.previewSupplements('reader', 'primary')
+    const manual = preview.ambiguous.flatMap((item) => item.manualChapters)
+      .find((item) => item.title === '第135章 師弟想求你一件事')!
+    const before = manifest(db)
+    for (const insertAfterIndex of [-2, 5, 0, 1]) {
+      await expect(service.applySupplements('reader', 'primary', {
+        previewToken: preview.previewToken, candidateIds: [], manualPlacements: [{ id: manual.id, insertAfterIndex }],
+      })).rejects.toMatchObject({ name: 'WebSourceSupplementSelectionError' })
+    }
+    expect(manifest(db)).toEqual(before)
+    expect(db.prepare('SELECT COUNT(*) AS n FROM web_book_supplements').get()).toEqual({ n: 1 })
+    expect(db.prepare('SELECT manifest_version FROM books WHERE id = ?').get('primary')).toEqual({ manifest_version: 2 })
+    const placed = await service.applySupplements('reader', 'primary', {
+      previewToken: preview.previewToken, candidateIds: [], manualPlacements: [{ id: manual.id, insertAfterIndex: 3 }],
+    })
+    expect(placed.changedCount).toBe(1)
+    db.close()
+  })
+
+  it('writes nothing on preview or on a confirmation that selects no chapter', async () => {
+    const { db, service } = setup()
+    pinPrimary(db)
+    const before = manifest(db)
+    const preview = await service.previewSupplements('reader', 'primary')
+    expect(preview.candidates).not.toEqual([])
+    expect(preview.ambiguous).not.toEqual([])
+    await expect(service.applySupplements('reader', 'primary', { previewToken: preview.previewToken, candidateIds: [] }))
+      .rejects.toMatchObject({ name: 'WebSourceSupplementSelectionError' })
+    expect(manifest(db)).toEqual(before)
+    expect(db.prepare('SELECT COUNT(*) AS n FROM web_book_supplements').get()).toEqual({ n: 0 })
+    expect(db.prepare('SELECT manifest_version FROM books WHERE id = ?').get('primary')).toEqual({ manifest_version: 1 })
     db.close()
   })
 })

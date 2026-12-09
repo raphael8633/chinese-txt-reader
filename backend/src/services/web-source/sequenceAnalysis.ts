@@ -1,7 +1,9 @@
-import { parseChapterOrdinal } from '../../utils/chapterOrdinal.js'
+import { CHAPTER_NUMERAL_CLASS, parseChapterOrdinal } from '../../utils/chapterOrdinal.js'
 import type { WebSourceChapter } from './types.js'
 
 type Entry = { ordinal: number; chapter: WebSourceChapter; sourceIndex: number }
+
+const VOLUME_HEADING_PATTERN = new RegExp(`^第${CHAPTER_NUMERAL_CLASS}+[卷部篇]`)
 
 /** Evidence only: never modify, sort or deduplicate the provider's chapter list. */
 export function analyzeChapterSequence(chapters: WebSourceChapter[]): {
@@ -16,7 +18,7 @@ export function analyzeChapterSequence(chapters: WebSourceChapter[]): {
     const chapter = chapters[index]
     // The shared ordinal parser also accepts volume/part headings. These are
     // not chapter identities and cannot fill a hole in a chapter-number run.
-    const ordinal = /^第[一二三四五六七八九十百千萬万零〇兩两\d]+[卷部篇]/.test(chapter.title.trim())
+    const ordinal = VOLUME_HEADING_PATTERN.test(chapter.title.trim())
       ? null : parseChapterOrdinal(chapter.title)
     const previous = chapters[index - 1]
     if (previous && /本卷終/.test(previous.title) && ordinal === 1 && segments.at(-1)!.length) {

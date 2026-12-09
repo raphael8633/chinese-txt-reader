@@ -29,6 +29,13 @@ describe('ReaderSettingsPanel', () => {
     expect(screen.queryByText('米白')).toBeNull()
   })
 
+  it('marks keyboard focus on every settings tab with a focus-visible outline', () => {
+    setup()
+    const tabs = screen.getAllByRole('tab')
+    expect(tabs.length).toBeGreaterThan(1)
+    for (const tab of tabs) expect(tab.className.split(/\s+/)).toContain('focus-visible:outline')
+  })
+
   it('switches tabs without scrolling — clicking 排版 shows 段首縮進', () => {
     setup()
     fireEvent.click(screen.getByTestId('settings-tab-layout'))
@@ -57,6 +64,15 @@ describe('ReaderSettingsPanel', () => {
     expect(screen.getByText('換行')).toBeTruthy()
     fireEvent.click(screen.getByRole('button', { name: '保留' }))
     expect(onUpdate).toHaveBeenCalledWith({ hardWrapMode: 'preserve' })
+  })
+
+  it('offers 自動, 合併 and 保留 as the 換行 modes', () => {
+    const { onUpdate } = setup({ hardWrapMode: 'preserve' })
+    fireEvent.click(screen.getByTestId('settings-tab-layout'))
+    fireEvent.click(screen.getByRole('button', { name: '自動' }))
+    expect(onUpdate).toHaveBeenLastCalledWith({ hardWrapMode: 'auto' })
+    fireEvent.click(screen.getByRole('button', { name: '合併' }))
+    expect(onUpdate).toHaveBeenLastCalledWith({ hardWrapMode: 'merge' })
   })
 
   it('switches to 過濾 tab and propagates newline-separated content filters', () => {

@@ -15,4 +15,8 @@ describe('parseChapterOrdinal', () => {
   it('does not infer an ordinal from ordinary prose', () => {
     expect(parseChapterOrdinal('今天有兩百個人')).toBeNull()
   })
+
+  it('gives no ordinal for a digit run past the safe integer range', () => {
+    expect(parseChapterOrdinal('第999999999999999999999章 異常資料')).toBeNull()
+  })
 })

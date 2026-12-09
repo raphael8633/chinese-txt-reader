@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest'
 import { decodeHtmlEntities } from '../utils/htmlEntities.js'
-import { splitParagraphs, detectChapters } from '../utils/bookText.js'
+import { detectChapters, mergeHardWrappedParagraphs } from '../../../shared/src/textParsing.js'
 
 describe('decodeHtmlEntities', () => {
   it('decodes the small set of always-supported named entities', () => {
@@ -60,13 +60,13 @@ describe('decodeHtmlEntities', () => {
     expect(decodeHtmlEntities('&completelyunknown;')).toBe('&completelyunknown;')
   })
 
-  it('decoding then splitParagraphs preserves chapter count for &nbsp;-only separator lines', () => {
-    // splitParagraphs trims and filter(Boolean)s lines within a block.
+  it('decoding then mergeHardWrappedParagraphs preserves chapter count for &nbsp;-only separator lines', () => {
+    // mergeHardWrappedParagraphs trims and filter(Boolean)s lines within a block.
     // A `&nbsp;`-only line decodes to a single space and gets dropped — but the
     // block boundary (\n{2,}) and chapter pattern (第X章) must stay intact.
     const raw = '第一章 開始\n&nbsp;\n內容一\n\n第二章 繼續\n內容二'
     const decoded = decodeHtmlEntities(raw)
-    const paragraphs = splitParagraphs(decoded)
+    const paragraphs = mergeHardWrappedParagraphs(decoded)
     const chapters = detectChapters(paragraphs)
     expect(chapters.length).toBe(2)
     expect(chapters[0].title.startsWith('第一章')).toBe(true)
@@ -74,8 +74,8 @@ describe('decodeHtmlEntities', () => {
   })
 
   it('recognizes chapter ordinals written with traditional or simplified two', () => {
-    expect(detectChapters(splitParagraphs('第兩百章 開始\n\n內文'))).toHaveLength(1)
-    expect(detectChapters(splitParagraphs('第两百零三章 繼續\n\n內文'))).toHaveLength(1)
+    expect(detectChapters(mergeHardWrappedParagraphs('第兩百章 開始\n\n內文'))).toHaveLength(1)
+    expect(detectChapters(mergeHardWrappedParagraphs('第两百零三章 繼續\n\n內文'))).toHaveLength(1)
   })
 
   it('leaves out-of-range numeric entities untouched without throwing', () => {

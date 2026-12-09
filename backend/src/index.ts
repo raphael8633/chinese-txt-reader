@@ -1,11 +1,13 @@
 import { buildApp } from './app.js'
 import { initDb } from './db.js'
-import { join, dirname } from 'node:path'
+import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-const __dirname = dirname(fileURLToPath(import.meta.url))
-const dataDir = process.env.RAPH_READER_DATA_DIR ?? join(__dirname, '..', 'data')
-const uploadsDir = process.env.RAPH_READER_UPLOADS_DIR ?? join(__dirname, '..', 'uploads')
+// The backend directory, whether this runs from src/ (tsx) or compiled to
+// dist/backend/src/ (tsc's rootDir is the repo root, to take in shared/).
+const backendDir = fileURLToPath(new URL(import.meta.url.includes('/dist/backend/src/') ? '../../../' : '../', import.meta.url))
+const dataDir = process.env.RAPH_READER_DATA_DIR ?? join(backendDir, 'data')
+const uploadsDir = process.env.RAPH_READER_UPLOADS_DIR ?? join(backendDir, 'uploads')
 const dbPath = process.env.RAPH_READER_DB_PATH ?? join(dataDir, 'raph-reader.db')
 
 const { mkdirSync } = await import('node:fs')
@@ -15,7 +17,7 @@ mkdirSync(uploadsDir, { recursive: true })
 
 const db = initDb(dbPath)
 
-const app = buildApp(db, uploadsDir)
+const app = buildApp(db, uploadsDir, { staticDir: process.env.RAPH_READER_STATIC_DIR })
 const host = process.env.HOST ?? '127.0.0.1'
 const port = Number(process.env.PORT ?? '3005')
 

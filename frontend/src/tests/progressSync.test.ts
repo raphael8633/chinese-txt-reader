@@ -6,8 +6,10 @@ vi.mock('../api.js')
 
 import { saveProgress, saveSharedProgress } from '../api.js'
 import { db } from '../db.js'
+import { AuthExpiredError, SharedProgressStaleError } from '../errors.js'
 import {
-  createSharedSession, markProgressSynced, syncedPositionOf, syncProgressBestEffort, syncSharedProgress, waitForSharedSaves, writeLocalProgress,
+  createSharedSession, markProgressSynced, sharedToProgress, syncedPositionOf, syncProgressBestEffort, syncSharedProgress, waitForSharedSaves,
+  writeLocalProgress,
 } from '../progressSync.js'
 
 const position = { positionType: 'chapter_index', positionValue: 4, chapterOffset: 120, chapterProgress: 0.05 }
@@ -49,8 +51,20 @@ describe('local progress sync state', () => {
     expect(await syncProgressBestEffort('book-1', position)).toEqual({ status: 'saved' })
     vi.mocked(saveProgress).mockRejectedValueOnce(new TypeError('Failed to fetch'))
     expect(await syncProgressBestEffort('book-1', position)).toEqual({ status: 'failed', reason: 'network' })
-    vi.mocked(saveProgress).mockRejectedValueOnce(Object.assign(new Error('Session 已過期'), { name: 'AuthExpiredError' }))
+    vi.mocked(saveProgress).mockRejectedValueOnce(new AuthExpiredError())
     expect(await syncProgressBestEffort('book-1', position)).toEqual({ status: 'failed', reason: 'auth' })
+  })
+
+  it('reports a server error (neither offline nor an expired login) as a network failure', async () => {
+    vi.mocked(saveProgress).mockRejectedValueOnce(new Error('500 Internal Server Error'))
+    expect(await syncProgressBestEffort('book-1', position)).toEqual({ status: 'failed', reason: 'network' })
+  })
+
+  it('keeps the row pending and reports a failure when the server rejects a per-book save with 409', async () => {
+    await writeLocalProgress('book-1', position, true)
+    vi.mocked(saveProgress).mockRejectedValue(new Error('Book is in a shared work; save through shared-progress'))
+    expect(await syncProgressBestEffort('book-1', position)).toMatchObject({ status: 'failed' })
+    expect((await db.progress.get('book-1'))?.pendingSync).toBe(true)
   })
 
   it('remembers the last server-confirmed position while newer positions stay pending', async () => {
@@ -109,9 +123,23 @@ describe('shared work progress sync', () => {
     expect(session.revision).toBe(5)
   })
 
+  it('sends only a complete chapter anchor, and confirms the row it was written from', async () => {
+    // The shared state for a non-anchor edition carries chapterProgress without chapterOffset;
+    // the server accepts the two only as a pair.
+    const halfAnchor = { positionType: 'chapter_index', positionValue: 2, chapterProgress: 0.4 }
+    await writeLocalProgress('book-1', halfAnchor, true)
+    vi.mocked(saveSharedProgress).mockResolvedValue(work(4))
+    const session = createSharedSession({ bookId: 'book-1', workId: 'w1', manifestVersion: 7, revision: 3 })
+    expect(await syncSharedProgress(session, halfAnchor)).toMatchObject({ status: 'saved' })
+    expect(saveSharedProgress).toHaveBeenLastCalledWith('book-1', {
+      positionType: 'chapter_index', positionValue: 2, manifestVersion: 7, expectedRevision: 3, expectedWorkId: 'w1',
+    }, false)
+    expect((await db.progress.get('book-1'))?.pendingSync).toBe(false)
+  })
+
   it('blocks after a 409, reports the current state once, never retries, and stops the rejected local row from competing', async () => {
     await writeLocalProgress('book-1', position, true)
-    vi.mocked(saveSharedProgress).mockRejectedValue(Object.assign(new Error('stale'), { name: 'SharedProgressStaleError', current: work(9) }))
+    vi.mocked(saveSharedProgress).mockRejectedValue(new SharedProgressStaleError(work(9)))
     const onStale = vi.fn()
     const session = createSharedSession({ bookId: 'book-1', workId: 'w1', manifestVersion: 7, revision: 3 }, onStale)
     expect(await syncSharedProgress(session, position)).toMatchObject({ status: 'stale' })
@@ -124,7 +152,7 @@ describe('shared work progress sync', () => {
   })
 
   it('reports an expired login as an auth failure without blocking the session', async () => {
-    vi.mocked(saveSharedProgress).mockRejectedValueOnce(Object.assign(new Error('Session 已過期'), { name: 'AuthExpiredError' }))
+    vi.mocked(saveSharedProgress).mockRejectedValueOnce(new AuthExpiredError())
     const session = createSharedSession({ bookId: 'book-1', workId: 'w1', manifestVersion: 7, revision: 3 })
     expect(await syncSharedProgress(session, position)).toEqual({ status: 'failed', reason: 'auth' })
     expect(session.blocked).toBeNull()
@@ -192,5 +220,34 @@ describe('shared work progress sync', () => {
     expect(await syncSharedProgress(session, position)).toMatchObject({ status: 'failed' })
     expect(await syncSharedProgress(session, position)).toMatchObject({ status: 'saved' })
     expect(session.blocked).toBeNull()
+  })
+})
+
+describe('sharedToProgress', () => {
+  it('maps a canonical position into a chapter_index reading position with its in-chapter anchor', () => {
+    expect(sharedToProgress({
+      kind: 'mapped', positionType: 'chapter_index', positionValue: 7,
+      chapterProgress: 0.25, chapterOffset: 300, updatedAt: '2026-11-01T00:00:00Z',
+    })).toEqual({
+      positionType: 'chapter_index', positionValue: 7, chapterProgress: 0.25, chapterOffset: 300, updatedAt: '2026-11-01T00:00:00Z',
+    })
+  })
+
+  it('omits a null or missing anchor instead of storing null, and reads a null updatedAt as empty', () => {
+    const progress = sharedToProgress({
+      kind: 'mapped', positionType: 'chapter_index', positionValue: 0, chapterProgress: null, chapterOffset: null, updatedAt: null,
+    })
+    expect(progress).toEqual({ positionType: 'chapter_index', positionValue: 0, updatedAt: '' })
+    expect('chapterProgress' in progress).toBe(false)
+    expect('chapterOffset' in progress).toBe(false)
+    expect(sharedToProgress({
+      kind: 'mapped', positionType: 'chapter_index', positionValue: 3, chapterProgress: 0.5, updatedAt: null,
+    })).toEqual({ positionType: 'chapter_index', positionValue: 3, chapterProgress: 0.5, updatedAt: '' })
+  })
+
+  it('keeps a zero anchor (start of chapter) rather than dropping it as falsy', () => {
+    expect(sharedToProgress({
+      kind: 'mapped', positionType: 'chapter_index', positionValue: 2, chapterProgress: 0, chapterOffset: 0, updatedAt: 'x',
+    })).toEqual({ positionType: 'chapter_index', positionValue: 2, chapterProgress: 0, chapterOffset: 0, updatedAt: 'x' })
   })
 })

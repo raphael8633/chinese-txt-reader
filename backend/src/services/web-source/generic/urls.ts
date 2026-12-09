@@ -143,6 +143,6 @@ function splitExtension(path: string): { base: string; extension: string } {
   return match ? { base: match[1], extension: match[2].toLowerCase() } : { base: path, extension: '' }
 }
 
-function trimTrailingSlash(path: string): string {
+export function trimTrailingSlash(path: string): string {
   return path.length > 1 && path.endsWith('/') ? path.slice(0, -1) : path
 }
