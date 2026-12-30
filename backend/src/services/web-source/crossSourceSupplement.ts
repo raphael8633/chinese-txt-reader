@@ -89,14 +89,14 @@ const NUM = '[一二三四五六七八九十百千万萬零〇两兩边\\d]+'
 const LIST_INDEX = /^\s*\d+\s*[.．]\s*(?=第)/
 const ORDINAL_PREFIX = new RegExp(`^\\s*(?:第\\s*${NUM}\\s*[章回节節]|${NUM}\\s*[章回节節]|${NUM}\\s*[、.:：]|${NUM}\\s+)\\s*`)
 const STORY_ORDINAL = new RegExp(`^\\s*(?:第\\s*${NUM}\\s*[章回节節]|${NUM}\\s*[章回节節])`)
-const STORY_SPECIAL = /^\s*(?:序章|楔子|引子|尾声|终章|番外)/
+const STORY_SPECIAL = /^\s*(?:序章|楔子|引子|尾声|终章|番外|外传)/
 /**
  * Matched against the simplified, note-stripped name. Deliberately broad: a
  * wrongly excluded chapter is merely not offered, while a wrongly offered note
  * would be written into the user's manifest.
  */
 const AUTHOR_NOTE_KEYWORDS = [
-  '感言', '总结', '推书', '请假', '单章', '感谢', '更新说明', '上架', '月票', '求票', '公告', '新书', '致歉',
+  '感言', '总结', '推书', '请假', '单章', '感谢', '更新说明', '上架', '月票', '求票', '公告', '新书', '致歉', '道歉',
   '聊聊', '本书', '作者', '唠叨', '汇报', '成绩', '求订阅', '求推荐', '说两句', '说一说', '通知', '更新',
 ]
 /** Side stories and epilogues: the only chapters that may be appended after the last anchor. */
@@ -112,6 +112,9 @@ function stripNotes(simplified: string): string {
     .replace(/第[一二三四五六七八九十百千\d]+更/g, '')
     .replace(/为.{0,3}盟主.*$/, '')
     .replace(/(?:加更|求月票|求订阅|求推荐票)\s*$/, '')
+    // Only after a real name: a plea-only title keeps 求票, so it stays an author note
+    // and keeps mapping by name.
+    .replace(/(?<=[\p{L}\p{N}])(?<!求)\s*求票\s*$/u, '')
 }
 
 function simplify(title: string): string {

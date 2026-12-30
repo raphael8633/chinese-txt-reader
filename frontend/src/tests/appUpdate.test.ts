@@ -194,6 +194,80 @@ describe('appUpdate', () => {
     }
   })
 
+  it('activating an update reloads the page onto the waiting service worker', async () => {
+    Object.defineProperty(globalThis.navigator, 'serviceWorker', {
+      configurable: true,
+      value: { ready: new Promise(() => undefined) },
+    })
+    const updateSW = vi.fn().mockResolvedValue(undefined)
+    const { registerSW } = await import('virtual:pwa-register')
+    vi.mocked(registerSW).mockReturnValue(updateSW)
+    const { registerAppUpdate, activateAppUpdate, stopAppUpdateAutoCheck } = await import('../appUpdate.js')
+    try {
+      registerAppUpdate()
+
+      await activateAppUpdate()
+
+      expect(updateSW).toHaveBeenCalledTimes(1)
+      expect(updateSW).toHaveBeenCalledWith(true)
+    } finally {
+      stopAppUpdateAutoCheck()
+    }
+  })
+
+  it('checks for an update when the browser comes back online', async () => {
+    const update = vi.fn().mockResolvedValue(undefined)
+    Object.defineProperty(globalThis.navigator, 'serviceWorker', {
+      configurable: true,
+      value: {
+        ready: Promise.resolve({ update, waiting: null, installing: null }),
+      },
+    })
+    const { startAppUpdateAutoCheck, stopAppUpdateAutoCheck } = await import('../appUpdate.js')
+    startAppUpdateAutoCheck()
+    try {
+      window.dispatchEvent(new Event('online'))
+
+      await vi.waitFor(() => expect(update).toHaveBeenCalledTimes(1))
+    } finally {
+      stopAppUpdateAutoCheck()
+    }
+  })
+
+  it('checks for an update when the page returns to the foreground, unless offline', async () => {
+    const update = vi.fn().mockResolvedValue(undefined)
+    Object.defineProperty(globalThis.navigator, 'serviceWorker', {
+      configurable: true,
+      value: {
+        ready: Promise.resolve({ update, waiting: null, installing: null }),
+      },
+    })
+    const visibility = vi.spyOn(document, 'visibilityState', 'get')
+    const onLine = vi.spyOn(globalThis.navigator, 'onLine', 'get')
+    const settle = () => new Promise((resolve) => setTimeout(resolve, 0))
+    const { startAppUpdateAutoCheck, stopAppUpdateAutoCheck } = await import('../appUpdate.js')
+    startAppUpdateAutoCheck()
+    try {
+      visibility.mockReturnValue('visible')
+      onLine.mockReturnValue(false)
+      document.dispatchEvent(new Event('visibilitychange'))
+      await settle()
+      expect(update).not.toHaveBeenCalled()
+
+      visibility.mockReturnValue('hidden')
+      onLine.mockReturnValue(true)
+      document.dispatchEvent(new Event('visibilitychange'))
+      await settle()
+      expect(update).not.toHaveBeenCalled()
+
+      visibility.mockReturnValue('visible')
+      document.dispatchEvent(new Event('visibilitychange'))
+      await vi.waitFor(() => expect(update).toHaveBeenCalledTimes(1))
+    } finally {
+      stopAppUpdateAutoCheck()
+    }
+  })
+
   it('returns updated to idle after a short confirmation window', async () => {
     vi.useFakeTimers()
     try {

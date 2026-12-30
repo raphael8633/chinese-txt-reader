@@ -37,10 +37,27 @@ expect() { # name url want_status want_type_prefix [head]
 
 # Local backend (serves API and frontend/dist).
 body=$(curl -s -m 10 "$LOCAL/healthz" || true)
-[ "$body" = '{"status":"ok"}' ] || fail "local healthz: $LOCAL/healthz → ${body:-no response}"
+case "$body" in '{"status":"ok"'*) ;; *) fail "local healthz: $LOCAL/healthz → ${body:-no response}" ;; esac
 ok "local healthz: $body"
+# backend/dist/build-info.json is written on every backend build; the running process reports the
+# one it started with. A mismatch means the build was never followed by a restart.
+info="$(dirname "$0")/../backend/dist/build-info.json"
+if [ -f "$info" ]; then
+  running=$(sed -nE 's/.*"build":"([^"]*)".*/\1/p' <<<"$body")
+  built=$(sed -nE 's/.*"build":"([^"]*)".*/\1/p' "$info")
+  [ "$running" = "$built" ] || fail "local backend runs build ${running:-unknown}, backend/dist is ${built:-unknown}: restart the backend"
+  ok "local backend runs the current build: $built"
+fi
 expect "local SPA fallback" "$LOCAL/books/smoke-nonexistent" 200 text/html
 expect "local missing asset is 404 (not HTML)" "$LOCAL/assets/smoke-nonexistent.js" 404 application/json
+
+# Gateway config: the auth-gated routes cannot be checked anonymously. The checker is
+# host-specific and left out of the public repo, so this step runs only where it exists.
+gateway_check="$(dirname "$0")/test-reader-api-compression.sh"
+if [ -f "$gateway_check" ] && command -v caddy >/dev/null; then
+  out=$(bash "$gateway_check" 2>&1) || fail "gateway config: $out"
+  ok "gateway config: $out"
+fi
 
 # Public, anonymous.
 out=$(probe "$PUBLIC" head)
@@ -56,5 +73,9 @@ expect "public service worker" "${PUBLIC}sw.js" 200 application/javascript
 asset=$(curl -s -m 15 "${PUBLIC}index.html" | grep -oE 'assets/index-[^"]+\.js' | head -n1 || true)
 [ -n "$asset" ] || fail "public index.html references no assets/index-*.js"
 expect "public entry asset" "${PUBLIC}${asset}" 200 application/javascript
+# The gateway compresses Reader responses (web chapter manifests are large); the public asset
+# handle shares the encode setting with the auth-gated API.
+encoding=$(curl -s -o /dev/null -m 15 -H 'Accept-Encoding: zstd, gzip' -w '%header{content-encoding}' "${PUBLIC}${asset}" || true)
+case "$encoding" in zstd|gzip) ok "public entry asset is compressed: $encoding" ;; *) fail "public entry asset not compressed (content-encoding: ${encoding:-none})" ;; esac
 
 echo "all checks passed"

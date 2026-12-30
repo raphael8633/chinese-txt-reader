@@ -1,7 +1,7 @@
 import iconv from 'iconv-lite'
 import type { HostPacingConfig, SafeFetchService } from '../fetch/SafeFetchService.js'
 import { decodeHtmlEntities } from '../../utils/htmlEntities.js'
-import { toSimplifiedQuery } from './textConversion.js'
+import { toSimplifiedQuery, toTraditionalTitle } from './textConversion.js'
 import { ensureWebSourceResponse } from './fetchGuard.js'
 import {
   cleanText,
@@ -251,6 +251,11 @@ export class DeclarativeWebSourceProvider implements WebSourceProvider {
   }
 
   private extractTitle(html: string): string {
+    const title = this.extractSiteTitle(html)
+    return this.site.title.toTraditional ? toTraditionalTitle(title) : title
+  }
+
+  private extractSiteTitle(html: string): string {
     // Sites name the book in the page <title> for SEO. A selector hit that <title> does
     // not contain is some other element sharing the markup (a recommendation card after
     // a layout change), so it yields to a later selector and is only used as a last resort.
@@ -347,8 +352,13 @@ export class DeclarativeWebSourceProvider implements WebSourceProvider {
     const paragraphs = splitParagraphs(block, this.site.paragraphs, strips, this.site.segmentFilters ?? [])
       .filter((paragraph) => !this.lineFilters.some((filter) => filter.test(paragraph)))
     if (paragraphs.length > 0) return paragraphs.join('\n\n')
-    // site-d serves some chapters as naked text with no paragraph markup at all.
-    return this.site.paragraphFallback === 'block-text' ? cleanText(block, strips) : ''
+    // site-d serves some chapters as naked text with no paragraph markup at all;
+    // there each source line stands in for a paragraph when line filters apply.
+    if (this.site.paragraphFallback !== 'block-text') return ''
+    return cleanText(block, strips)
+      .split('\n')
+      .filter((line) => !this.lineFilters.some((filter) => filter.test(line)))
+      .join('\n')
   }
 }
 

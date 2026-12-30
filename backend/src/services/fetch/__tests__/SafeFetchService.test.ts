@@ -12,6 +12,7 @@ import {
   SsrfBlockedError,
   UnsupportedContentTypeError,
   defaultRequester,
+  httpsAgent,
   type RequesterOptions,
   parseRetryAfter,
   runWithFetchBudget,
@@ -380,6 +381,18 @@ describe('SafeFetchService absolute timeout', () => {
       await new Promise<void>((resolve) => server.close(() => resolve()))
     }
   }, 10_000)
+})
+
+describe('httpsAgent', () => {
+  // Cloudflare answers a resumed TLS session with a challenge on some hosts (site-g):
+  // after the keep-alive socket closes, the next socket resuming the cached session got
+  // 403 on every request, while full handshakes kept getting 200.
+  it('keeps connections alive but never resumes a TLS session', () => {
+    expect(httpsAgent.options.keepAlive).toBe(true)
+    // Otherwise the same idle-socket timeout as Node's global agent.
+    expect(httpsAgent.options.timeout).toBe(5000)
+    expect(httpsAgent.options.maxCachedSessions).toBe(0)
+  })
 })
 
 describe('defaultRequester body', () => {

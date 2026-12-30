@@ -19,6 +19,8 @@ interface BuildAppOptions {
   staticDir?: string
   /** Log destination at the production level, for tests; production logs to stdout. */
   logStream?: { write(line: string): void }
+  /** Commit backend/dist was built from (backend/dist/build-info.json), reported on /healthz. */
+  build?: string | null
 }
 
 export function buildApp(
@@ -45,7 +47,7 @@ export function buildApp(
   })
 
   app.get('/healthz', async () => {
-    return { status: 'ok' }
+    return { status: 'ok', build: options?.build ?? null }
   })
 
   app.get('/api/me', { preHandler: authHook }, async (req) => {

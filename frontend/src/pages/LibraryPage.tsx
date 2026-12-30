@@ -1,3 +1,4 @@
+import type { SupplementAmbiguityReason } from '../../../shared/src/supplementAmbiguity.js'
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { useNavigate } from 'react-router-dom'
 import {
@@ -5,6 +6,7 @@ import {
   cancelWebSourcePrefetch,
   createWebSource,
   deleteBook,
+  setBookFinished,
   fetchWebSourceChapters,
   fetchWebSourceChapterHashes,
   getBookContent,
@@ -30,7 +32,7 @@ import {
 } from '../api.js'
 import { AuthExpiredError, SharedProgressStaleError, SupplementPreviewStaleError } from '../errors.js'
 import { db } from '../db.js'
-import { listOfflineBooks, removeOfflineBook, saveBookForOffline, syncOfflineWorkIds } from '../offline.js'
+import { listOfflineBooks, removeOfflineBook, saveBookForOffline, syncOfflineBooks } from '../offline.js'
 import {
   CACHED_DOWNLOAD_WINDOW,
   cancelWebBookDownload,
@@ -53,6 +55,7 @@ import { WEB_SOURCE_NAMES, formatSourceLabels, formatSourceName } from '../utils
 import { preflightAndSetPreferred } from '../sourcePreference.js'
 import { rekeyWebChapterCache } from '../webChapterCacheRekey.js'
 import { sharedToProgress } from '../progressSync.js'
+import { newChaptersSinceFinished, partitionShelf } from '../libraryShelf.js'
 
 const LIBRARY_LOAD_TIMEOUT_MS = 8_000
 
@@ -119,6 +122,17 @@ function normalizeWebSourceUrl(value: string): string {
   return /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`
 }
 
+// Whether 已讀完 is expanded is a per-device view choice, not synced.
+const FINISHED_OPEN_KEY = 'raph-reader:library-finished-open'
+
+function readFinishedOpen(): boolean {
+  try { return localStorage.getItem(FINISHED_OPEN_KEY) === '1' } catch { return false }
+}
+
+function writeFinishedOpen(open: boolean): void {
+  try { localStorage.setItem(FINISHED_OPEN_KEY, open ? '1' : '0') } catch { /* private mode: stays per-session */ }
+}
+
 /** A card per work (the server decides membership); a book outside any work is its own card. */
 const cardKeyOf = (book: Book) => book.workId ?? book.id
 
@@ -143,7 +157,7 @@ function hasWebSibling(book: Book, books: Book[]): boolean {
   return books.some(other => other.id !== book.id && other.sourceType === 'web' && other.workId === book.workId)
 }
 
-const SUPPLEMENT_AMBIGUITY_REASONS: Record<string, string> = {
+const SUPPLEMENT_AMBIGUITY_REASONS: Record<SupplementAmbiguityReason, string> = {
   renamed_or_variant: '本書此處的章節名稱不同，無法確認是否同一章',
   unbracketed: '位於本書目錄頭尾之外，無法確定插入位置',
   name_elsewhere: '本書其他位置已有同名章節，可能只是順序不同',
@@ -205,6 +219,7 @@ export function LibraryPage() {
   const [loading, setLoading] = useState(true)
   const [uploading, setUploading] = useState(false)
   const [editing, setEditing] = useState(false)
+  const [finishedOpen, setFinishedOpen] = useState(readFinishedOpen)
   const [webSourceQuery, setWebSourceQuery] = useState('')
   const [addingWebSource, setAddingWebSource] = useState(false)
   const [previewingWebSource, setPreviewingWebSource] = useState(false)
@@ -354,7 +369,7 @@ export function LibraryPage() {
       const localBooks = await listOfflineBooks()
       if (!isCurrent()) return null
       setOfflineBookIds(new Set(localBooks.map(book => book.id)))
-      void syncOfflineWorkIds(nextBooks.filter(book => localBooks.some(local => local.id === book.id))).catch(() => undefined)
+      void syncOfflineBooks(nextBooks.filter(book => localBooks.some(local => local.id === book.id))).catch(() => undefined)
       return booksWithLocalProgress
     } catch (e) {
       if (!isCurrent()) return null
@@ -591,6 +606,31 @@ export function LibraryPage() {
         return next
       })
       setBooks(current => current.filter(item => item.id !== book.id))
+    } catch (e) {
+      showActionError(e)
+    } finally {
+      setSavingBookId(null)
+    }
+  }
+
+  /** Moves a card to or from 已讀完; the server marks every edition of the work. */
+  async function handleSetFinished(bookGroup: Book[], finished: boolean) {
+    const target = bookGroup[0]
+    if (savingBookId) return
+    try {
+      setSavingBookId(target.id)
+      setError(null)
+      await setBookFinished(target.id, finished)
+      const at = new Date().toISOString()
+      const memberIds = new Set(bookGroup.map(member => member.id))
+      const mark = (item: Book): Book => {
+        if (!memberIds.has(item.id)) return item
+        if (!finished) return { ...item, finished: null }
+        const chapters = item.chapters ?? []
+        return { ...item, finished: { at, chapterCount: chapters.length, lastChapterKey: chapters.at(-1)?.chapterKey ?? null } }
+      }
+      booksRef.current = booksRef.current.map(mark)
+      setBooks(current => current.map(mark))
     } catch (e) {
       showActionError(e)
     } finally {
@@ -910,6 +950,397 @@ export function LibraryPage() {
     }
   }
 
+  function renderBookCard(bookGroup: Book[]) {
+    const book = bookGroup[0]
+    const groupFinished = bookGroup.some(member => member.finished)
+    const newChapters = groupFinished ? newChaptersSinceFinished(bookGroup) : 0
+    const finishedButton = (
+      <button
+        type="button"
+        onClick={() => void handleSetFinished(bookGroup, !groupFinished)}
+        disabled={savingBookId !== null || offlineMode}
+        className="min-h-11 rounded border border-neutral-700 px-3 py-1 text-sm text-neutral-100 hover:bg-neutral-800 disabled:opacity-50 sm:min-h-9"
+      >
+        {groupFinished ? '移回書架' : '標為已讀完'}
+      </button>
+    )
+    const groupKey = cardKeyOf(book)
+    const groupExpanded = expandedBookGroups.has(groupKey)
+    const downloadState = downloadStates.get(book.id)
+    // While a supplement preview is open, other manifest changes would make it stale.
+    // Grouped cards show one representative book; a panel or notice for any
+    // member of the group belongs on that card.
+    const inThisCard = (bookId: string | undefined) => bookGroup.some(member => member.id === bookId)
+    const sourceLabels = formatSourceLabels(bookGroup.filter(member => member.sourceType === 'web'), sourceNames)
+    const preferredId = book.workId ? book.preferredBookId : undefined
+    const supplementPanelOpen = inThisCard(supplementPanel?.book.id)
+    const multiSource = bookGroup.length > 1
+    const sourceLabel = (member: Book) => (member.sourceType === 'web'
+      ? sourceLabels[member.id] ?? formatSourceName(member.sourceUrl, member.providerId, sourceNames)
+      : '上傳書籍')
+    // 補章 only ever targets the work's 補章 web edition; every other web source is a donor.
+    const supplementTarget = bookGroup.find(member => (
+      member.sourceType === 'web' && (!member.workId || member.supplementBookId === member.id)
+    ))
+    const canPreviewSupplements = !!supplementTarget
+      && bookGroup.some(member => member.id !== supplementTarget.id && member.sourceType === 'web')
+    const undoableMembers = bookGroup.filter(member => (
+      member.sourceType === 'web' && (member.supplementBatchCount ?? 0) > 0 && !!member.latestSupplementBatch
+    ))
+    const showSupplementMenu = canPreviewSupplements || undoableMembers.length > 0
+    const supplementButton = (
+      <button
+        type="button"
+        aria-expanded={supplementMenuGroupKey === groupKey}
+        aria-controls={`supplement-menu-${book.id}`}
+        onClick={() => setSupplementMenuGroupKey(current => (current === groupKey ? null : groupKey))}
+        className="inline-flex min-h-11 items-center justify-center rounded border border-emerald-700 px-3 py-1.5 text-sm text-emerald-100 hover:bg-emerald-950 disabled:opacity-50 sm:min-h-9"
+      >
+        補章
+      </button>
+    )
+    const sourceActions = (b: Book) => {
+      const download = downloadStates.get(b.id)
+      const progressIndex = getProgressChapterIndex(b)
+      return (
+        <>
+          <button
+            onClick={() => setRenamingBook(b)}
+            disabled={savingBookId === b.id}
+            className="inline-flex min-h-11 items-center justify-center rounded border border-neutral-700 px-3 py-1.5 text-sm hover:bg-neutral-800 disabled:opacity-50 sm:min-h-9"
+          >
+            重新命名
+          </button>
+          {groupBooksByWork(books).length > 1 && (
+            <button
+              onClick={() => setMergingBook(b)}
+              disabled={savingBookId === b.id}
+              className="inline-flex min-h-11 items-center justify-center rounded border border-neutral-700 px-3 py-1.5 text-sm hover:bg-neutral-800 disabled:opacity-50 sm:min-h-9"
+            >
+              合併到…
+            </button>
+          )}
+          <button
+            onClick={() => setDeletingBook(b)}
+            disabled={savingBookId === b.id}
+            className="inline-flex min-h-11 items-center justify-center rounded border border-red-800 px-3 py-1.5 text-sm text-red-200 hover:bg-red-950 disabled:opacity-50 sm:min-h-9"
+          >
+            刪除
+          </button>
+          {b.sourceType === 'web' && (
+            <button
+              onClick={() => handleRefreshWebSource(b)}
+              disabled={savingBookId === b.id || supplementPanelOpen || offlineMode || download?.status === 'running'}
+              className="inline-flex min-h-11 items-center justify-center rounded border border-emerald-700 px-3 py-1.5 text-sm text-emerald-100 hover:bg-emerald-950 disabled:opacity-50 sm:min-h-9"
+            >
+              {savingBookId === b.id ? '整理中…' : '重新整理章節目錄'}
+            </button>
+          )}
+          {download?.status === 'running' ? (
+            <button
+              onClick={() => cancelWebBookDownload(b.id)}
+              className="inline-flex min-h-11 items-center justify-center rounded border border-amber-700 px-3 py-1.5 text-sm text-amber-100 hover:bg-amber-950 sm:min-h-9"
+            >
+              取消下載
+            </button>
+          ) : offlineBookIds.has(b.id) ? (
+            <>
+              <button
+                onClick={() => handleRemoveOffline(b)}
+                disabled={savingBookId === b.id}
+                className="inline-flex min-h-11 items-center justify-center rounded border border-neutral-700 px-3 py-1.5 text-sm hover:bg-neutral-800 disabled:opacity-50 sm:min-h-9"
+              >
+                移除離線副本
+              </button>
+              {b.sourceType === 'web' && partialWebBookIds.has(b.id) && (
+                <button
+                  onClick={() => handleDownload(b, { missingOnly: true })}
+                  disabled={savingBookId === b.id || offlineMode}
+                  className="inline-flex min-h-11 items-center justify-center rounded border border-cyan-700 px-3 py-1.5 text-sm text-cyan-100 hover:bg-cyan-950 disabled:opacity-50 sm:min-h-9"
+                >補足整本離線</button>
+              )}
+            </>
+          ) : (
+            <button
+              onClick={() => handleDownload(b)}
+              disabled={savingBookId === b.id || offlineMode}
+              className="inline-flex min-h-11 items-center justify-center rounded border border-cyan-700 px-3 py-1.5 text-sm text-cyan-100 hover:bg-cyan-950 disabled:opacity-50 sm:min-h-9"
+            >
+              {b.sourceType === 'web' ? '下載全部' : '下載離線副本'}
+            </button>
+          )}
+          {download?.status !== 'running'
+            && b.sourceType === 'web'
+            && progressIndex !== null && (
+            <button
+              onClick={() => handleDownload(b, {
+                startChapterIndex: progressIndex,
+                refreshExisting: offlineBookIds.has(b.id),
+              })}
+              disabled={savingBookId === b.id || offlineMode}
+              className="inline-flex min-h-11 items-center justify-center rounded border border-cyan-700 px-3 py-1.5 text-sm text-cyan-100 hover:bg-cyan-950 disabled:opacity-50 sm:min-h-9"
+            >
+              {offlineBookIds.has(b.id)
+                ? '從目前章節起重新下載'
+                : '下載後續'}
+            </button>
+          )}
+        </>
+      )
+    }
+    return (
+    <div
+      key={book.id}
+      className="p-4 border border-neutral-800 rounded-lg bg-neutral-900 transition-colors"
+    >
+      <button
+        onClick={() => { if (!editing) navigate(`/read/${book.id}`) }}
+        className="block w-full text-left"
+        disabled={editing}
+      >
+        <div className="flex items-start justify-between gap-4">
+          <div className="font-medium">{book.title.trim()}</div>
+          <div className="text-sm text-cyan-300 shrink-0">
+            {formatProgressLabel(book)}
+          </div>
+        </div>
+        <div className="mt-1 flex flex-wrap items-center gap-x-2 text-sm text-neutral-400">
+          {book.sourceType === 'web' && (
+            <span className="text-emerald-300">{sourceLabels[book.id] ?? formatSourceName(book.sourceUrl, book.providerId, sourceNames)}</span>
+          )}
+          <span>{book.progress?.updatedAt
+            ? `上次閱讀 ${new Date(book.progress.updatedAt).toLocaleDateString('zh-TW')}`
+            : `上傳 ${new Date(book.createdAt).toLocaleDateString('zh-TW')}`
+          }</span>
+          {offlineBookIds.has(book.id) && (
+            <span className="text-emerald-300">已下載</span>
+          )}
+          {newChapters > 0 && (
+            <span className="text-cyan-300">{`+${newChapters.toLocaleString('zh-TW')} 新章`}</span>
+          )}
+        </div>
+      </button>
+      {!editing && bookGroup.length > 1 && (
+        <>
+          <button
+            type="button"
+            aria-expanded={groupExpanded}
+            aria-controls={`book-sources-${book.id}`}
+            onClick={() => setExpandedBookGroups(current => {
+              const next = new Set(current)
+              if (next.has(groupKey)) next.delete(groupKey)
+              else next.add(groupKey)
+              return next
+            })}
+            className="mt-3 rounded-full border border-neutral-700 px-3 py-1 text-sm text-neutral-300 hover:bg-neutral-800"
+          >
+            {bookGroup.length} 個書源
+          </button>
+          {groupExpanded && (
+            <div id={`book-sources-${book.id}`} className="mt-2 grid gap-2 border-t border-neutral-800 pt-2">
+              {bookGroup.map((sourceBook, index) => (
+                <div key={sourceBook.id} data-source-id={sourceBook.id} className="flex items-center gap-2">
+                  {/* A row click reads this source once; it never changes the preference. */}
+                  <button
+                    type="button"
+                    onClick={() => navigate(`/read/${sourceBook.id}`)}
+                    className="flex min-w-0 flex-1 items-center justify-between gap-3 rounded px-3 py-2 text-left hover:bg-neutral-800"
+                  >
+                    <span className="text-sm text-neutral-100">
+                      {sourceBook.sourceType === 'web' ? sourceLabels[sourceBook.id] : '上傳書籍'}
+                      {preferredId
+                        ? sourceBook.id === preferredId && <span className="ml-2 text-xs text-cyan-300">預設書源</span>
+                        : index === 0 && <span className="ml-2 text-xs text-cyan-300">預設</span>}
+                    </span>
+                    <span className="text-xs text-neutral-400">
+                      {formatProgressLabel(sourceBook)}
+                      {offlineBookIds.has(sourceBook.id) ? ' · 已下載' : ''}
+                    </span>
+                  </button>
+                  {preferredId && sourceBook.workId === book.workId && sourceBook.id !== preferredId && (
+                    <button
+                      type="button"
+                      onClick={() => void handleSetPreferred(sourceBook)}
+                      disabled={savingBookId !== null || offlineMode}
+                      className="min-h-11 shrink-0 rounded border border-cyan-700 px-2 py-1 text-xs text-cyan-100 hover:bg-cyan-950 disabled:opacity-50 sm:min-h-9"
+                    >
+                      設為預設書源
+                    </button>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+        </>
+      )}
+      {editing && !multiSource && (
+        <div className="mt-3 flex flex-wrap items-center gap-2">
+          {sourceActions(book)}
+          {showSupplementMenu && supplementButton}
+          {finishedButton}
+        </div>
+      )}
+      {editing && multiSource && (
+        <div className="mt-3 flex flex-wrap items-center gap-2">
+          {showSupplementMenu && supplementButton}
+          {finishedButton}
+        </div>
+      )}
+      {editing && supplementMenuGroupKey === groupKey && (
+        <div
+          id={`supplement-menu-${book.id}`}
+          role="group"
+          aria-label="補章選項"
+          className="mt-2 flex flex-wrap gap-2 rounded border border-emerald-900 bg-neutral-950 p-2"
+        >
+          {canPreviewSupplements && supplementTarget && (
+            <>
+              {multiSource && (
+                <p className="w-full text-xs text-neutral-400">
+                  {bookGroup.some(member => member.id === preferredId && member.sourceType !== 'web')
+                    ? `只補入「${sourceLabel(supplementTarget)}」：預設書源是上傳書籍，補章寫進缺章最少的線上書源；其他書源只當補源，不會被改動。`
+                    : `只補入預設書源「${sourceLabel(supplementTarget)}」；其他書源只當補源，不會被改動。`}
+                </p>
+              )}
+              <button
+                type="button"
+                onClick={() => handleOpenSupplements(supplementTarget)}
+                disabled={savingBookId === supplementTarget.id || offlineMode || downloadStates.get(supplementTarget.id)?.status === 'running'}
+                className="inline-flex min-h-11 items-center justify-center rounded border border-emerald-700 px-3 py-1.5 text-sm text-emerald-100 hover:bg-emerald-950 disabled:opacity-50 sm:min-h-9"
+              >
+                預覽可補入章節
+              </button>
+            </>
+          )}
+          {undoableMembers.map(member => (
+            <button
+              key={member.id}
+              type="button"
+              onClick={() => handleUndoSupplements(member, member.latestSupplementBatch!.batchId)}
+              disabled={savingBookId === member.id || supplementPanelOpen || offlineMode || downloadStates.get(member.id)?.status === 'running'}
+              className="inline-flex min-h-11 items-center justify-center rounded border border-amber-700 px-3 py-1.5 text-sm text-amber-100 hover:bg-amber-950 disabled:opacity-50 sm:min-h-9"
+            >
+              {/* Another source's old batch must not read as the default's. */}
+              {multiSource && member.id !== supplementTarget?.id
+                ? `撤銷「${sourceLabel(member)}」上次補章（${member.latestSupplementBatch!.count.toLocaleString('zh-TW')} 章）`
+                : `撤銷上次補章（${member.latestSupplementBatch!.count.toLocaleString('zh-TW')} 章）`}
+            </button>
+          ))}
+        </div>
+      )}
+      {editing && multiSource && (
+        <div className="mt-3 grid gap-3 border-t border-neutral-800 pt-3">
+          {bookGroup.map((sourceBook, index) => {
+            const sourceDownload = downloadStates.get(sourceBook.id)
+            return (
+              <div key={sourceBook.id} role="group" aria-label={`書源：${sourceLabel(sourceBook)}`} data-source-id={sourceBook.id}>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-sm text-neutral-100">
+                    {sourceLabel(sourceBook)}
+                    {preferredId
+                      ? sourceBook.id === preferredId && <span className="ml-2 text-xs text-cyan-300">預設書源</span>
+                      : index === 0 && <span className="ml-2 text-xs text-cyan-300">預設</span>}
+                    <span className="ml-2 text-xs text-neutral-400">
+                      {formatProgressLabel(sourceBook)}
+                      {offlineBookIds.has(sourceBook.id) ? ' · 已下載' : ''}
+                    </span>
+                  </span>
+                  {preferredId && sourceBook.workId === book.workId && sourceBook.id !== preferredId && (
+                    <button
+                      type="button"
+                      onClick={() => void handleSetPreferred(sourceBook)}
+                      disabled={savingBookId !== null || offlineMode}
+                      className="min-h-11 shrink-0 rounded border border-cyan-700 px-2 py-1 text-xs text-cyan-100 hover:bg-cyan-950 disabled:opacity-50 sm:min-h-9"
+                    >
+                      設為預設書源
+                    </button>
+                  )}
+                </div>
+                <div className="mt-2 flex flex-wrap items-center gap-2">{sourceActions(sourceBook)}</div>
+                {sourceDownload && (
+                  <WebDownloadProgress
+                    state={sourceDownload}
+                    onDismiss={() => clearWebBookDownload(sourceBook.id)}
+                    onRetry={() => handleDownload(sourceBook, {
+                      startChapterIndex: sourceDownload.startChapterIndex,
+                      refreshExisting: sourceDownload.refreshExisting,
+                      missingOnly: sourceDownload.missingOnly,
+                    })}
+                  />
+                )}
+              </div>
+            )
+          })}
+        </div>
+      )}
+      {supplementPanel && supplementPanelOpen && (
+        <SupplementPreviewPanel
+          state={supplementPanel}
+          targetLabel={`${supplementPanel.book.title.trim()}（${formatSourceName(
+            supplementPanel.book.sourceUrl, supplementPanel.book.providerId, sourceNames,
+          )}）`}
+          donorChapters={new Map(books.map(member => [member.id, member.chapters]))}
+          busy={savingBookId === book.id}
+          onSetSelection={(ids) => setSupplementPanel(current => (current ? { ...current, selected: new Set(ids) } : current))}
+          onToggle={(id) => setSupplementPanel(current => {
+            if (!current) return current
+            const selected = new Set(current.selected)
+            if (selected.has(id)) selected.delete(id)
+            else selected.add(id)
+            return { ...current, selected }
+          })}
+          onManualPlacement={(id, position) => setSupplementPanel(current => {
+            if (!current) return current
+            const manualPlacements = { ...current.manualPlacements }
+            if (position === null) delete manualPlacements[id]
+            else manualPlacements[id] = position
+            return { ...current, manualPlacements }
+          })}
+          onConfirm={handleApplySupplements}
+          onCancel={() => setSupplementPanel(null)}
+        />
+      )}
+      {lastSupplementBatch && inThisCard(lastSupplementBatch.bookId) && (
+        <div role="status" className="mt-3 flex flex-wrap items-center gap-3 rounded border border-emerald-800 bg-neutral-950 p-2 text-sm text-emerald-100">
+          <div>
+            <p>已從其他來源補入 {lastSupplementBatch.count.toLocaleString('zh-TW')} 章：</p>
+            <ul className="list-disc pl-5">
+              {lastSupplementBatch.lines.map(line => <li key={line}>{line}</li>)}
+              {lastSupplementBatch.count > lastSupplementBatch.lines.length && (
+                <li>{`另有 ${(lastSupplementBatch.count - lastSupplementBatch.lines.length).toLocaleString('zh-TW')} 章`}</li>
+              )}
+            </ul>
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              const target = bookGroup.find(member => member.id === lastSupplementBatch.bookId)
+              if (target) void handleUndoSupplements(target, lastSupplementBatch.batchId)
+            }}
+            disabled={savingBookId === book.id || supplementPanelOpen || offlineMode}
+            className="min-h-11 rounded border border-amber-700 px-3 py-1 text-amber-100 hover:bg-amber-950 disabled:opacity-50 sm:min-h-9"
+          >
+            {`撤銷這次補章（${lastSupplementBatch.count.toLocaleString('zh-TW')} 章）`}
+          </button>
+        </div>
+      )}
+      {downloadState && !(editing && multiSource) && (
+        <WebDownloadProgress
+          state={downloadState}
+          onDismiss={() => clearWebBookDownload(book.id)}
+          onRetry={() => handleDownload(book, {
+            startChapterIndex: downloadState.startChapterIndex,
+            refreshExisting: downloadState.refreshExisting,
+            missingOnly: downloadState.missingOnly,
+          })}
+        />
+      )}
+    </div>
+    )
+  }
+
+  const shelf = partitionShelf(groupBooksByWork(books))
+
   return (
     <div className="min-h-screen bg-neutral-950 text-neutral-100">
       <div className="p-4 max-w-2xl mx-auto">
@@ -1101,375 +1532,36 @@ export function LibraryPage() {
           <p>尚無書籍，請上傳 .txt 檔案或加入線上書</p>
         </div>
       ) : (
-        <div className="grid gap-3">
-          {groupBooksByWork(books).map(bookGroup => {
-            const book = bookGroup[0]
-            const groupKey = cardKeyOf(book)
-            const groupExpanded = expandedBookGroups.has(groupKey)
-            const downloadState = downloadStates.get(book.id)
-            // While a supplement preview is open, other manifest changes would make it stale.
-            // Grouped cards show one representative book; a panel or notice for any
-            // member of the group belongs on that card.
-            const inThisCard = (bookId: string | undefined) => bookGroup.some(member => member.id === bookId)
-            const sourceLabels = formatSourceLabels(bookGroup.filter(member => member.sourceType === 'web'), sourceNames)
-            const preferredId = book.workId ? book.preferredBookId : undefined
-            const supplementPanelOpen = inThisCard(supplementPanel?.book.id)
-            const multiSource = bookGroup.length > 1
-            const sourceLabel = (member: Book) => (member.sourceType === 'web'
-              ? sourceLabels[member.id] ?? formatSourceName(member.sourceUrl, member.providerId, sourceNames)
-              : '上傳書籍')
-            // 補章 only ever targets the work's 補章 web edition; every other web source is a donor.
-            const supplementTarget = bookGroup.find(member => (
-              member.sourceType === 'web' && (!member.workId || member.supplementBookId === member.id)
-            ))
-            const canPreviewSupplements = !!supplementTarget
-              && bookGroup.some(member => member.id !== supplementTarget.id && member.sourceType === 'web')
-            const undoableMembers = bookGroup.filter(member => (
-              member.sourceType === 'web' && (member.supplementBatchCount ?? 0) > 0 && !!member.latestSupplementBatch
-            ))
-            const showSupplementMenu = canPreviewSupplements || undoableMembers.length > 0
-            const supplementButton = (
+        <>
+          <div className="grid gap-3">
+            {shelf.active.map(renderBookCard)}
+          </div>
+          {shelf.active.length === 0 && (
+            <p className="py-6 text-center text-sm text-neutral-400">書架上的書都讀完了</p>
+          )}
+          {shelf.finished.length > 0 && (
+            <section aria-label="已讀完" className="mt-6">
               <button
                 type="button"
-                aria-expanded={supplementMenuGroupKey === groupKey}
-                aria-controls={`supplement-menu-${book.id}`}
-                onClick={() => setSupplementMenuGroupKey(current => (current === groupKey ? null : groupKey))}
-                className="inline-flex min-h-11 items-center justify-center rounded border border-emerald-700 px-3 py-1.5 text-sm text-emerald-100 hover:bg-emerald-950 disabled:opacity-50 sm:min-h-9"
+                aria-expanded={finishedOpen}
+                aria-controls="finished-shelf"
+                onClick={() => {
+                  setFinishedOpen(!finishedOpen)
+                  writeFinishedOpen(!finishedOpen)
+                }}
+                className="flex min-h-11 w-full items-center justify-between rounded border border-neutral-800 px-4 py-2 text-left text-neutral-300 hover:bg-neutral-900"
               >
-                補章
+                <span>{`已讀完 · ${shelf.finished.length.toLocaleString('zh-TW')} 本`}</span>
+                <span aria-hidden="true" className="text-sm text-neutral-500">{finishedOpen ? '收合' : '展開'}</span>
               </button>
-            )
-            const sourceActions = (b: Book) => {
-              const download = downloadStates.get(b.id)
-              const progressIndex = getProgressChapterIndex(b)
-              return (
-                <>
-                  <button
-                    onClick={() => setRenamingBook(b)}
-                    disabled={savingBookId === b.id}
-                    className="inline-flex min-h-11 items-center justify-center rounded border border-neutral-700 px-3 py-1.5 text-sm hover:bg-neutral-800 disabled:opacity-50 sm:min-h-9"
-                  >
-                    重新命名
-                  </button>
-                  {groupBooksByWork(books).length > 1 && (
-                    <button
-                      onClick={() => setMergingBook(b)}
-                      disabled={savingBookId === b.id}
-                      className="inline-flex min-h-11 items-center justify-center rounded border border-neutral-700 px-3 py-1.5 text-sm hover:bg-neutral-800 disabled:opacity-50 sm:min-h-9"
-                    >
-                      合併到…
-                    </button>
-                  )}
-                  <button
-                    onClick={() => setDeletingBook(b)}
-                    disabled={savingBookId === b.id}
-                    className="inline-flex min-h-11 items-center justify-center rounded border border-red-800 px-3 py-1.5 text-sm text-red-200 hover:bg-red-950 disabled:opacity-50 sm:min-h-9"
-                  >
-                    刪除
-                  </button>
-                  {b.sourceType === 'web' && (
-                    <button
-                      onClick={() => handleRefreshWebSource(b)}
-                      disabled={savingBookId === b.id || supplementPanelOpen || offlineMode || download?.status === 'running'}
-                      className="inline-flex min-h-11 items-center justify-center rounded border border-emerald-700 px-3 py-1.5 text-sm text-emerald-100 hover:bg-emerald-950 disabled:opacity-50 sm:min-h-9"
-                    >
-                      {savingBookId === b.id ? '整理中…' : '重新整理章節目錄'}
-                    </button>
-                  )}
-                  {download?.status === 'running' ? (
-                    <button
-                      onClick={() => cancelWebBookDownload(b.id)}
-                      className="inline-flex min-h-11 items-center justify-center rounded border border-amber-700 px-3 py-1.5 text-sm text-amber-100 hover:bg-amber-950 sm:min-h-9"
-                    >
-                      取消下載
-                    </button>
-                  ) : offlineBookIds.has(b.id) ? (
-                    <>
-                      <button
-                        onClick={() => handleRemoveOffline(b)}
-                        disabled={savingBookId === b.id}
-                        className="inline-flex min-h-11 items-center justify-center rounded border border-neutral-700 px-3 py-1.5 text-sm hover:bg-neutral-800 disabled:opacity-50 sm:min-h-9"
-                      >
-                        移除離線副本
-                      </button>
-                      {b.sourceType === 'web' && partialWebBookIds.has(b.id) && (
-                        <button
-                          onClick={() => handleDownload(b, { missingOnly: true })}
-                          disabled={savingBookId === b.id || offlineMode}
-                          className="inline-flex min-h-11 items-center justify-center rounded border border-cyan-700 px-3 py-1.5 text-sm text-cyan-100 hover:bg-cyan-950 disabled:opacity-50 sm:min-h-9"
-                        >補足整本離線</button>
-                      )}
-                    </>
-                  ) : (
-                    <button
-                      onClick={() => handleDownload(b)}
-                      disabled={savingBookId === b.id || offlineMode}
-                      className="inline-flex min-h-11 items-center justify-center rounded border border-cyan-700 px-3 py-1.5 text-sm text-cyan-100 hover:bg-cyan-950 disabled:opacity-50 sm:min-h-9"
-                    >
-                      {b.sourceType === 'web' ? '下載全部' : '下載離線副本'}
-                    </button>
-                  )}
-                  {download?.status !== 'running'
-                    && b.sourceType === 'web'
-                    && progressIndex !== null && (
-                    <button
-                      onClick={() => handleDownload(b, {
-                        startChapterIndex: progressIndex,
-                        refreshExisting: offlineBookIds.has(b.id),
-                      })}
-                      disabled={savingBookId === b.id || offlineMode}
-                      className="inline-flex min-h-11 items-center justify-center rounded border border-cyan-700 px-3 py-1.5 text-sm text-cyan-100 hover:bg-cyan-950 disabled:opacity-50 sm:min-h-9"
-                    >
-                      {offlineBookIds.has(b.id)
-                        ? '從目前章節起重新下載'
-                        : '下載後續'}
-                    </button>
-                  )}
-                </>
-              )
-            }
-            return (
-            <div
-              key={book.id}
-              className="p-4 border border-neutral-800 rounded-lg bg-neutral-900 transition-colors"
-            >
-              <button
-                onClick={() => { if (!editing) navigate(`/read/${book.id}`) }}
-                className="block w-full text-left"
-                disabled={editing}
-              >
-                <div className="flex items-start justify-between gap-4">
-                  <div className="font-medium">{book.title.trim()}</div>
-                  <div className="text-sm text-cyan-300 shrink-0">
-                    {formatProgressLabel(book)}
-                  </div>
-                </div>
-                <div className="mt-1 flex flex-wrap items-center gap-x-2 text-sm text-neutral-400">
-                  {book.sourceType === 'web' && (
-                    <span className="text-emerald-300">{sourceLabels[book.id] ?? formatSourceName(book.sourceUrl, book.providerId, sourceNames)}</span>
-                  )}
-                  <span>{book.progress?.updatedAt
-                    ? `上次閱讀 ${new Date(book.progress.updatedAt).toLocaleDateString('zh-TW')}`
-                    : `上傳 ${new Date(book.createdAt).toLocaleDateString('zh-TW')}`
-                  }</span>
-                  {offlineBookIds.has(book.id) && (
-                    <span className="text-emerald-300">已下載</span>
-                  )}
-                </div>
-              </button>
-              {!editing && bookGroup.length > 1 && (
-                <>
-                  <button
-                    type="button"
-                    aria-expanded={groupExpanded}
-                    aria-controls={`book-sources-${book.id}`}
-                    onClick={() => setExpandedBookGroups(current => {
-                      const next = new Set(current)
-                      if (next.has(groupKey)) next.delete(groupKey)
-                      else next.add(groupKey)
-                      return next
-                    })}
-                    className="mt-3 rounded-full border border-neutral-700 px-3 py-1 text-sm text-neutral-300 hover:bg-neutral-800"
-                  >
-                    {bookGroup.length} 個書源
-                  </button>
-                  {groupExpanded && (
-                    <div id={`book-sources-${book.id}`} className="mt-2 grid gap-2 border-t border-neutral-800 pt-2">
-                      {bookGroup.map((sourceBook, index) => (
-                        <div key={sourceBook.id} data-source-id={sourceBook.id} className="flex items-center gap-2">
-                          {/* A row click reads this source once; it never changes the preference. */}
-                          <button
-                            type="button"
-                            onClick={() => navigate(`/read/${sourceBook.id}`)}
-                            className="flex min-w-0 flex-1 items-center justify-between gap-3 rounded px-3 py-2 text-left hover:bg-neutral-800"
-                          >
-                            <span className="text-sm text-neutral-100">
-                              {sourceBook.sourceType === 'web' ? sourceLabels[sourceBook.id] : '上傳書籍'}
-                              {preferredId
-                                ? sourceBook.id === preferredId && <span className="ml-2 text-xs text-cyan-300">預設書源</span>
-                                : index === 0 && <span className="ml-2 text-xs text-cyan-300">預設</span>}
-                            </span>
-                            <span className="text-xs text-neutral-400">
-                              {formatProgressLabel(sourceBook)}
-                              {offlineBookIds.has(sourceBook.id) ? ' · 已下載' : ''}
-                            </span>
-                          </button>
-                          {preferredId && sourceBook.workId === book.workId && sourceBook.id !== preferredId && (
-                            <button
-                              type="button"
-                              onClick={() => void handleSetPreferred(sourceBook)}
-                              disabled={savingBookId !== null || offlineMode}
-                              className="min-h-11 shrink-0 rounded border border-cyan-700 px-2 py-1 text-xs text-cyan-100 hover:bg-cyan-950 disabled:opacity-50 sm:min-h-9"
-                            >
-                              設為預設書源
-                            </button>
-                          )}
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                </>
-              )}
-              {editing && !multiSource && (
-                <div className="mt-3 flex flex-wrap items-center gap-2">
-                  {sourceActions(book)}
-                  {showSupplementMenu && supplementButton}
+              {finishedOpen && (
+                <div id="finished-shelf" className="mt-3 grid gap-3">
+                  {shelf.finished.map(renderBookCard)}
                 </div>
               )}
-              {editing && multiSource && showSupplementMenu && (
-                <div className="mt-3 flex flex-wrap items-center gap-2">{supplementButton}</div>
-              )}
-              {editing && supplementMenuGroupKey === groupKey && (
-                <div
-                  id={`supplement-menu-${book.id}`}
-                  role="group"
-                  aria-label="補章選項"
-                  className="mt-2 flex flex-wrap gap-2 rounded border border-emerald-900 bg-neutral-950 p-2"
-                >
-                  {canPreviewSupplements && supplementTarget && (
-                    <>
-                      {multiSource && (
-                        <p className="w-full text-xs text-neutral-400">
-                          {`只補入預設書源「${sourceLabel(supplementTarget)}」；其他書源只當補源，不會被改動。`}
-                        </p>
-                      )}
-                      <button
-                        type="button"
-                        onClick={() => handleOpenSupplements(supplementTarget)}
-                        disabled={savingBookId === supplementTarget.id || offlineMode || downloadStates.get(supplementTarget.id)?.status === 'running'}
-                        className="inline-flex min-h-11 items-center justify-center rounded border border-emerald-700 px-3 py-1.5 text-sm text-emerald-100 hover:bg-emerald-950 disabled:opacity-50 sm:min-h-9"
-                      >
-                        預覽可補入章節
-                      </button>
-                    </>
-                  )}
-                  {undoableMembers.map(member => (
-                    <button
-                      key={member.id}
-                      type="button"
-                      onClick={() => handleUndoSupplements(member, member.latestSupplementBatch!.batchId)}
-                      disabled={savingBookId === member.id || supplementPanelOpen || offlineMode || downloadStates.get(member.id)?.status === 'running'}
-                      className="inline-flex min-h-11 items-center justify-center rounded border border-amber-700 px-3 py-1.5 text-sm text-amber-100 hover:bg-amber-950 disabled:opacity-50 sm:min-h-9"
-                    >
-                      {/* Another source's old batch must not read as the default's. */}
-                      {multiSource && member.id !== supplementTarget?.id
-                        ? `撤銷「${sourceLabel(member)}」上次補章（${member.latestSupplementBatch!.count.toLocaleString('zh-TW')} 章）`
-                        : `撤銷上次補章（${member.latestSupplementBatch!.count.toLocaleString('zh-TW')} 章）`}
-                    </button>
-                  ))}
-                </div>
-              )}
-              {editing && multiSource && (
-                <div className="mt-3 grid gap-3 border-t border-neutral-800 pt-3">
-                  {bookGroup.map((sourceBook, index) => {
-                    const sourceDownload = downloadStates.get(sourceBook.id)
-                    return (
-                      <div key={sourceBook.id} role="group" aria-label={`書源：${sourceLabel(sourceBook)}`} data-source-id={sourceBook.id}>
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <span className="text-sm text-neutral-100">
-                            {sourceLabel(sourceBook)}
-                            {preferredId
-                              ? sourceBook.id === preferredId && <span className="ml-2 text-xs text-cyan-300">預設書源</span>
-                              : index === 0 && <span className="ml-2 text-xs text-cyan-300">預設</span>}
-                            <span className="ml-2 text-xs text-neutral-400">
-                              {formatProgressLabel(sourceBook)}
-                              {offlineBookIds.has(sourceBook.id) ? ' · 已下載' : ''}
-                            </span>
-                          </span>
-                          {preferredId && sourceBook.workId === book.workId && sourceBook.id !== preferredId && (
-                            <button
-                              type="button"
-                              onClick={() => void handleSetPreferred(sourceBook)}
-                              disabled={savingBookId !== null || offlineMode}
-                              className="min-h-11 shrink-0 rounded border border-cyan-700 px-2 py-1 text-xs text-cyan-100 hover:bg-cyan-950 disabled:opacity-50 sm:min-h-9"
-                            >
-                              設為預設書源
-                            </button>
-                          )}
-                        </div>
-                        <div className="mt-2 flex flex-wrap items-center gap-2">{sourceActions(sourceBook)}</div>
-                        {sourceDownload && (
-                          <WebDownloadProgress
-                            state={sourceDownload}
-                            onDismiss={() => clearWebBookDownload(sourceBook.id)}
-                            onRetry={() => handleDownload(sourceBook, {
-                              startChapterIndex: sourceDownload.startChapterIndex,
-                              refreshExisting: sourceDownload.refreshExisting,
-                              missingOnly: sourceDownload.missingOnly,
-                            })}
-                          />
-                        )}
-                      </div>
-                    )
-                  })}
-                </div>
-              )}
-              {supplementPanel && supplementPanelOpen && (
-                <SupplementPreviewPanel
-                  state={supplementPanel}
-                  targetLabel={`${supplementPanel.book.title.trim()}（${formatSourceName(
-                    supplementPanel.book.sourceUrl, supplementPanel.book.providerId, sourceNames,
-                  )}）`}
-                  donorChapters={new Map(books.map(member => [member.id, member.chapters]))}
-                  busy={savingBookId === book.id}
-                  onSetSelection={(ids) => setSupplementPanel(current => (current ? { ...current, selected: new Set(ids) } : current))}
-                  onToggle={(id) => setSupplementPanel(current => {
-                    if (!current) return current
-                    const selected = new Set(current.selected)
-                    if (selected.has(id)) selected.delete(id)
-                    else selected.add(id)
-                    return { ...current, selected }
-                  })}
-                  onManualPlacement={(id, position) => setSupplementPanel(current => {
-                    if (!current) return current
-                    const manualPlacements = { ...current.manualPlacements }
-                    if (position === null) delete manualPlacements[id]
-                    else manualPlacements[id] = position
-                    return { ...current, manualPlacements }
-                  })}
-                  onConfirm={handleApplySupplements}
-                  onCancel={() => setSupplementPanel(null)}
-                />
-              )}
-              {lastSupplementBatch && inThisCard(lastSupplementBatch.bookId) && (
-                <div role="status" className="mt-3 flex flex-wrap items-center gap-3 rounded border border-emerald-800 bg-neutral-950 p-2 text-sm text-emerald-100">
-                  <div>
-                    <p>已從其他來源補入 {lastSupplementBatch.count.toLocaleString('zh-TW')} 章：</p>
-                    <ul className="list-disc pl-5">
-                      {lastSupplementBatch.lines.map(line => <li key={line}>{line}</li>)}
-                      {lastSupplementBatch.count > lastSupplementBatch.lines.length && (
-                        <li>{`另有 ${(lastSupplementBatch.count - lastSupplementBatch.lines.length).toLocaleString('zh-TW')} 章`}</li>
-                      )}
-                    </ul>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const target = bookGroup.find(member => member.id === lastSupplementBatch.bookId)
-                      if (target) void handleUndoSupplements(target, lastSupplementBatch.batchId)
-                    }}
-                    disabled={savingBookId === book.id || supplementPanelOpen || offlineMode}
-                    className="min-h-11 rounded border border-amber-700 px-3 py-1 text-amber-100 hover:bg-amber-950 disabled:opacity-50 sm:min-h-9"
-                  >
-                    {`撤銷這次補章（${lastSupplementBatch.count.toLocaleString('zh-TW')} 章）`}
-                  </button>
-                </div>
-              )}
-              {downloadState && !(editing && multiSource) && (
-                <WebDownloadProgress
-                  state={downloadState}
-                  onDismiss={() => clearWebBookDownload(book.id)}
-                  onRetry={() => handleDownload(book, {
-                    startChapterIndex: downloadState.startChapterIndex,
-                    refreshExisting: downloadState.refreshExisting,
-                    missingOnly: downloadState.missingOnly,
-                  })}
-                />
-              )}
-            </div>
-            )
-          })}
-        </div>
+            </section>
+          )}
+        </>
       )}
       {!loading && <ReadingListLink />}
       </div>

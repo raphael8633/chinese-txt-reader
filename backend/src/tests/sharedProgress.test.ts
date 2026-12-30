@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os'
 import { initDb } from '../db.js'
 import { buildApp } from '../app.js'
 import type Database from 'better-sqlite3'
-import { matchChapterIdentity, reconcileWorks, saveAnchorIfCurrent } from '../services/sharedProgress.js'
+import { mapAnchor, matchChapterIdentity, reconcileWorks, saveAnchorIfCurrent } from '../services/sharedProgress.js'
 
 const web = (db: Database.Database, id: string, user = 'dev-user', title = ' Same  Story ', names = ['第一章 開始', '第二章 再會'], time = '2026-01-01') => {
   db.prepare(`INSERT INTO books (id,user_id,title,original_filename,file_size,char_count,source_type,manifest_version,created_at,updated_at)
@@ -95,6 +95,11 @@ describe('auto shared reading progress', () => {
   it('does not count a number-only chapter as covering the named chapter of the same number', async () => {
     web(db,'a','dev-user','Same Story',['第一章 甲','第二章','第三章'])
     web(db,'b','dev-user','same story',['第一章 甲','第二章 乙'],'2026-01-03')
+    expect((await get(app,'a')).json().preferredBookId).toBe('b')
+  })
+  it('does not count an 外傳 apology note as body coverage when ranking editions', async () => {
+    web(db,'a','dev-user','Same Story',['第一章 甲','第二章 乙','外傳道歉'])
+    web(db,'b','dev-user','same story',['第一章 甲','第二章 乙','第三章 丙'],'2026-01-03')
     expect((await get(app,'a')).json().preferredBookId).toBe('b')
   })
   it('automatically ranks new works even when the database was upgraded from an old preference schema', async () => {
@@ -883,6 +888,37 @@ describe('auto shared reading progress', () => {
         updated_at:'2026-03-02T00:00:00.000Z'})
       expect(progressRow('w')).toBeUndefined()
     })
+  })
+})
+
+describe('mapAnchor across editions with 求票 in chapter names', () => {
+  const manifest = (titles: string[]) => titles.map((title, chapter_index) => ({ chapter_index, title, url: `https://x.test/${chapter_index}`, chapter_key: null }))
+  const source = manifest(['第一章 甲', '第二章 求票', '第三章 夜談求票', '第四章 丁'])
+  const target = manifest(['第1章 甲', '第2章 求票', '第3章 夜談', '第4章 丁'])
+
+  it('maps a chapter whose name only carries a 求票 suffix onto the same chapter without it', () => {
+    expect(mapAnchor(source, target, 2, '第三章 夜談求票')).toEqual({ kind: 'mapped', positionValue: 2 })
+  })
+
+  it('keeps mapping a plea-only chapter by its name', () => {
+    expect(mapAnchor(source, target, 1, '第二章 求票')).toEqual({ kind: 'mapped', positionValue: 1 })
+    expect(mapAnchor(source, target, 3, '第四章 丁')).toEqual({ kind: 'mapped', positionValue: 3 })
+  })
+})
+
+describe('mapAnchor does not use the supplement detection key', () => {
+  const manifest = (titles: string[]) => titles.map((title, chapter_index) => ({ chapter_index, title, url: `https://x.test/${chapter_index}`, chapter_key: null }))
+
+  it('leaves names that differ only in Arabic vs Chinese numerals unmapped', () => {
+    const source = manifest(['第10章 甲', '第11章 玩的不是一個遊戲', '第12章 乙'])
+    const target = manifest(['第10章 甲', '第11章 玩的不是1個遊戲', '第12章 乙'])
+    expect(mapAnchor(source, target, 1, '第11章 玩的不是一個遊戲')).toMatchObject({ kind: 'unmapped' })
+  })
+
+  it('leaves a name that drops the book title unmapped', () => {
+    const source = manifest(['第1章 甲', '第230章 藍白社長空缺！', '第3章 乙'])
+    const target = manifest(['第1章 甲', '第219章 長空缺！', '第3章 乙'])
+    expect(mapAnchor(source, target, 1, '第230章 藍白社長空缺！')).toMatchObject({ kind: 'unmapped' })
   })
 })
 

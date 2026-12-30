@@ -758,6 +758,12 @@ async function defaultLookup(hostname: string): Promise<LookupResult[]> {
   return results.map((result) => ({ address: result.address, family: result.family as 4 | 6 }))
 }
 
+/**
+ * Keep-alive, but every new socket does a full TLS handshake: Cloudflare challenges a
+ * resumed session on some hosts (site-g), and then every request on it.
+ */
+export const httpsAgent = new https.Agent({ keepAlive: true, timeout: 5000, maxCachedSessions: 0 })
+
 export function defaultRequester(url: URL, options: RequesterOptions): Promise<RequestResult> {
   const transport = url.protocol === 'https:' ? https : http
 
@@ -783,6 +789,7 @@ export function defaultRequester(url: URL, options: RequesterOptions): Promise<R
       url,
       {
         method: options.method ?? 'GET',
+        ...(url.protocol === 'https:' ? { agent: httpsAgent } : {}),
         timeout: options.timeoutMs,
         headers: {
           'user-agent': 'raph-reader-network-import/0.1',

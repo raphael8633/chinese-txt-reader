@@ -1,5 +1,6 @@
 import type { Book, Progress, ReaderSettings } from './api.js'
 import { db, type LocalBook } from './db.js'
+import { rekeyWebChapterCache } from './webChapterCacheRekey.js'
 
 const CONTENT_CHUNK_SIZE = 128 * 1024
 const SERVICE_WORKER_READY_TIMEOUT_MS = 8000
@@ -55,14 +56,35 @@ export async function listOfflineBooks(): Promise<Book[]> {
   })
 }
 
-/** Copies the server's current work id onto offline copies, so offline cards group as online ones do. */
-export async function syncOfflineWorkIds(books: Book[]): Promise<void> {
-  await db.transaction('rw', db.books, async () => {
+/**
+ * Brings the device's book records up to the server's: the work id, so offline cards group
+ * as online ones do, and a web book's chapter list once its manifest changed on the server.
+ * Device chapters are keyed by index, so they move with the manifest in the same transaction;
+ * otherwise an offline open would read them against the old list.
+ */
+export async function syncOfflineBooks(books: Book[]): Promise<void> {
+  await db.transaction('rw', db.books, db.webChapterCache, async () => {
     for (const book of books) {
       const local = await db.books.get(book.id)
-      if (!local || local.workId === book.workId) continue
-      const { workId: _previous, ...rest } = local
-      await db.books.put(book.workId ? { ...rest, workId: book.workId } : rest)
+      if (!local) continue
+      let next: LocalBook = local
+      if (local.workId !== book.workId) {
+        const { workId: _previous, ...rest } = local
+        next = book.workId ? { ...rest, workId: book.workId } : rest
+      }
+      const manifestChanged = book.sourceType === 'web' && book.chapters !== undefined
+        && book.manifestVersion !== undefined && book.manifestVersion !== local.manifestVersion
+      if (manifestChanged) {
+        next = {
+          ...next,
+          chapters: book.chapters,
+          manifestVersion: book.manifestVersion,
+          paragraphCount: book.paragraphCount,
+          updatedAt: book.updatedAt,
+        }
+        await rekeyWebChapterCache(book.id, book.chapters!)
+      }
+      if (next !== local) await db.books.put(next)
     }
   })
 }

@@ -15,3 +15,5 @@ docs/feedback.md
 frontend/test-results/
 frontend/playwright-report/
 __pycache__/
+# real-fixture tests hold copyrighted page snapshots (add-web-source skill): run, then delete
+*.temp.test.ts

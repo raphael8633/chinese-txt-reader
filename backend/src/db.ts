@@ -181,6 +181,14 @@ function migrateBooksTable(db: Database.Database): void {
   }
   db.prepare(`UPDATE books SET manifest_version = 1 WHERE source_type = 'web' AND manifest_version = 0`).run()
 
+  // 已讀完: set on every edition of a work together. The chapter count and last
+  // chapter key at marking time let the library count chapters published since.
+  if (!columnNames.has('finished_at')) {
+    db.prepare('ALTER TABLE books ADD COLUMN finished_at TEXT').run()
+    db.prepare('ALTER TABLE books ADD COLUMN finished_chapter_count INTEGER').run()
+    db.prepare('ALTER TABLE books ADD COLUMN finished_last_chapter_key TEXT').run()
+  }
+
   // 2026-09-04: never written (all NULL in production) and no override UI ever
   // shipped — automatic detection in utils/encoding.ts is the whole story.
   // better-sqlite3 bundles SQLite 3.49, well past the 3.35 DROP COLUMN floor.
@@ -224,7 +232,8 @@ function migrateWebSourceTables(db: Database.Database): void {
 
   // Cross-source supplements are the source of truth for chapters spliced into a
   // primary manifest from a same-title sibling book; refresh re-merges them. Every
-  // column is NOT NULL (no NULL sentinels, see M-003).
+  // column but the id is NOT NULL (no NULL sentinels, see M-003). SQLite lets a TEXT
+  // primary key hold NULL; the only writer always sets a randomUUID().
   db.prepare(`CREATE TABLE IF NOT EXISTS web_book_supplements (
     id TEXT PRIMARY KEY,
     book_id TEXT NOT NULL REFERENCES books(id) ON DELETE CASCADE,
@@ -316,6 +325,14 @@ function migrateReaderSettingsTable(db: Database.Database): void {
 
   if (!columnNames.has('tap_scroll_mode')) {
     db.prepare(`ALTER TABLE reader_settings ADD COLUMN tap_scroll_mode TEXT NOT NULL DEFAULT 'allDown'`).run()
+  }
+
+  if (!columnNames.has('repair_mark')) {
+    db.prepare(`ALTER TABLE reader_settings ADD COLUMN repair_mark TEXT NOT NULL DEFAULT 'color'`).run()
+  }
+
+  if (!columnNames.has('repair_mark_color')) {
+    db.prepare(`ALTER TABLE reader_settings ADD COLUMN repair_mark_color TEXT NOT NULL DEFAULT '#d9480f'`).run()
   }
 
   // Fix: SQLite UNIQUE(user_id, book_id) does not prevent duplicate NULLs (NULL != NULL).

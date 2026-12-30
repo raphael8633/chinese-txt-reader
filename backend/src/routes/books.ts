@@ -166,7 +166,10 @@ export const booksRoutes: FastifyPluginAsync<BooksPluginOptions> = async (app, o
            p.chapter_offset,
            p.chapter_progress,
            p.page_index,
-           p.updated_at AS progress_updated_at
+           p.updated_at AS progress_updated_at,
+           b.finished_at,
+           b.finished_chapter_count,
+           b.finished_last_chapter_key
          FROM books b
          LEFT JOIN reading_progress p
            ON p.user_id = b.user_id
@@ -180,7 +183,7 @@ export const booksRoutes: FastifyPluginAsync<BooksPluginOptions> = async (app, o
          WHERE b.user_id = ?
          ORDER BY MAX(COALESCE(p.updated_at, ''), COALESCE(w.updated_at, '')) DESC, b.created_at DESC`,
       )
-      .all(userId) as Pick<
+      .all(userId) as (Pick<
         BookRow,
         | 'id'
         | 'title'
@@ -200,7 +203,7 @@ export const booksRoutes: FastifyPluginAsync<BooksPluginOptions> = async (app, o
       | 'chapter_progress'
       | 'page_index'
         | 'progress_updated_at'
-      >[]
+      > & { finished_at: string | null; finished_chapter_count: number | null; finished_last_chapter_key: string | null })[]
 
     for (const row of rows) {
       if (row.paragraph_count > 0) continue
@@ -278,6 +281,9 @@ export const booksRoutes: FastifyPluginAsync<BooksPluginOptions> = async (app, o
           : {}),
         createdAt: r.created_at,
         updatedAt: r.updated_at,
+        finished: r.finished_at === null
+          ? null
+          : { at: r.finished_at, chapterCount: r.finished_chapter_count ?? 0, lastChapterKey: r.finished_last_chapter_key },
         progress: r.position_type === null
           ? null
           : {
@@ -388,6 +394,52 @@ export const booksRoutes: FastifyPluginAsync<BooksPluginOptions> = async (app, o
     })()
 
     return reply.code(200).send({ id, title: trimmed, updatedAt: now })
+  })
+
+  // PUT /api/books/:id/finished — move the whole work to or from 已讀完
+  app.put('/api/books/:id/finished', { preHandler: authHook }, async (req, reply) => {
+    const { id } = req.params as { id: string }
+    const { finished } = (req.body ?? {}) as { finished?: unknown }
+    if (typeof finished !== 'boolean') {
+      return reply.code(400).send({ error: 'finished must be a boolean' })
+    }
+    const userId = req.userId
+    const existing = db.prepare(`SELECT id FROM books WHERE id = ? AND user_id = ?`).get(id, userId)
+    if (!existing) {
+      return reply.code(404).send({ error: 'Not found' })
+    }
+
+    const finishedAt = finished ? new Date().toISOString() : null
+    db.transaction(() => {
+      reconcileWorks(db, userId)
+      const work = readWork(db, userId, id)
+      const bookIds = work
+        ? (db.prepare(`SELECT book_id FROM reading_work_members WHERE work_id = ? AND user_id = ?`)
+          .all(work.id, userId) as { book_id: string }[]).map(row => row.book_id)
+        : [id]
+      const update = db.prepare(`UPDATE books SET finished_at = ?, finished_chapter_count = ?, finished_last_chapter_key = ?
+        WHERE id = ? AND user_id = ?`)
+      for (const bookId of bookIds) {
+        if (!finished) {
+          update.run(null, null, null, bookId, userId)
+          continue
+        }
+        const web = db.prepare(`SELECT COUNT(*) AS count,
+            (SELECT COALESCE(chapter_key, url) FROM web_book_chapters
+              WHERE book_id = ? AND user_id = ? ORDER BY chapter_index DESC LIMIT 1) AS lastKey
+          FROM web_book_chapters WHERE book_id = ? AND user_id = ?`)
+          .get(bookId, userId, bookId, userId) as { count: number; lastKey: string | null }
+        if (web.count > 0) {
+          update.run(finishedAt, web.count, web.lastKey, bookId, userId)
+        } else {
+          const row = db.prepare(`SELECT chapters_json FROM books WHERE id = ? AND user_id = ?`)
+            .get(bookId, userId) as { chapters_json: string }
+          update.run(finishedAt, parseChaptersJson(row.chapters_json).length, null, bookId, userId)
+        }
+      }
+    })()
+
+    return reply.code(200).send({ id, finishedAt })
   })
 
   // DELETE /api/books/:id — delete book and associated user data

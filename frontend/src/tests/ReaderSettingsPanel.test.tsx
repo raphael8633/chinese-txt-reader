@@ -51,6 +51,24 @@ describe('ReaderSettingsPanel', () => {
     expect(screen.getByText('護眼')).toBeTruthy()
   })
 
+  it('sets how text filled in from other sources is marked, and in which color, on the 主題 tab', () => {
+    const { onUpdate } = setup()
+    fireEvent.click(screen.getByTestId('settings-tab-theme'))
+    expect(screen.getByText('補字標示')).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: '底線' }))
+    expect(onUpdate).toHaveBeenLastCalledWith({ repairMark: 'underline' })
+    fireEvent.click(screen.getByRole('button', { name: '標示顏色 藍' }))
+    expect(onUpdate).toHaveBeenLastCalledWith({ repairMarkColor: '#1c7ed6' })
+    expect(screen.getByRole('button', { name: '標示顏色 橘' }).getAttribute('aria-pressed')).toBe('true')
+  })
+
+  it('hides the mark color while marking is off', () => {
+    setup({ repairMark: 'none' })
+    fireEvent.click(screen.getByTestId('settings-tab-theme'))
+    expect(screen.getByRole('button', { name: '不標示' })).toBeTruthy()
+    expect(screen.queryByRole('button', { name: '標示顏色 橘' })).toBeNull()
+  })
+
   it('switches to 操作 tab and exposes 工具列 + 點擊模式', () => {
     setup()
     fireEvent.click(screen.getByTestId('settings-tab-control'))

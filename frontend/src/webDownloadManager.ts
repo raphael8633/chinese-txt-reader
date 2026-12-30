@@ -1,22 +1,73 @@
-import type { Book, Chapter, WebSourceChapterContent, WebSourceChapterWindow } from './api.js'
+import type { Book, Chapter, DifferingSource, RepairRange, WebSourceChapterContent, WebSourceChapterWindow } from './api.js'
 import { db, type LocalWebChapter } from './db.js'
 import { AuthExpiredError, SourceBusyError } from './errors.js'
 import { toLocalBook } from './offline.js'
 
 /**
- * The cached chapter rows that still belong to this table of contents: the row's
- * index is listed, and when the listed chapter has a sourceUrl, the row's matches it.
+ * The cached chapter rows that still belong to this table of contents, each at its
+ * current index. Rows are keyed by the mutable chapter index, and the manifest can
+ * change on the server (refresh, cleanup) after a device downloaded the book, so a
+ * row follows its sourceUrl to the chapter listing it. A row without a usable URL
+ * match stays only at an index whose chapter has no sourceUrl or the same one.
+ * When two rows land on one chapter the newer copy wins. Unmoved rows are returned
+ * as the same objects, in input order.
  */
 export function compatibleCachedWebChapters(
   rows: LocalWebChapter[],
   chapters: Pick<Chapter, 'index' | 'sourceUrl'>[],
 ): LocalWebChapter[] {
   const chapterByIndex = new Map(chapters.map(chapter => [chapter.index, chapter]))
-  return rows.filter((row) => {
-    const manifestChapter = chapterByIndex.get(row.chapterIndex)
-    return manifestChapter !== undefined
-      && (!manifestChapter.sourceUrl || manifestChapter.sourceUrl === row.sourceUrl)
-  })
+  const indexByUrl = new Map<string, number | null>()
+  for (const chapter of chapters) {
+    if (!chapter.sourceUrl) continue
+    indexByUrl.set(chapter.sourceUrl, indexByUrl.has(chapter.sourceUrl) ? null : chapter.index)
+  }
+  const targetOf = (row: LocalWebChapter): number | null => {
+    const byUrl = row.sourceUrl ? indexByUrl.get(row.sourceUrl) : undefined
+    if (byUrl !== undefined && byUrl !== null) return byUrl
+    const listed = chapterByIndex.get(row.chapterIndex)
+    if (listed === undefined) return null
+    return !listed.sourceUrl || listed.sourceUrl === row.sourceUrl ? row.chapterIndex : null
+  }
+  const winners = new Map<number, LocalWebChapter>()
+  const targets = new Map<LocalWebChapter, number>()
+  for (const row of rows) {
+    const target = targetOf(row)
+    if (target === null) continue
+    targets.set(row, target)
+    const current = winners.get(target)
+    if (current === undefined || row.cachedAt > current.cachedAt
+      || (row.cachedAt === current.cachedAt && row.chapterIndex === target && current.chapterIndex !== target)) {
+      winners.set(target, row)
+    }
+  }
+  return rows
+    .filter(row => targets.has(row) && winners.get(targets.get(row)!) === row)
+    .map(row => (row.chapterIndex === targets.get(row) ? row : { ...row, chapterIndex: targets.get(row)! }))
+}
+
+/**
+ * This device's usable chapters of a web book under `chapters`. When the manifest
+ * moved any of them, the device copy is rewritten at the new indices first, so a
+ * later chapter write at a moved index cannot overwrite text another chapter uses.
+ */
+export async function readDeviceWebChapters(
+  bookId: string,
+  chapters: Pick<Chapter, 'index' | 'sourceUrl'>[],
+): Promise<LocalWebChapter[]> {
+  const rows = await db.webChapterCache.where('bookId').equals(bookId).toArray()
+  const compatible = compatibleCachedWebChapters(rows, chapters)
+  const original = new Set(rows)
+  if (compatible.every(row => original.has(row))) return compatible
+  await db.transaction('rw', db.webChapterCache, async () => {
+    const current = compatibleCachedWebChapters(
+      await db.webChapterCache.where('bookId').equals(bookId).toArray(),
+      chapters,
+    )
+    await db.webChapterCache.where('bookId').equals(bookId).delete()
+    if (current.length > 0) await db.webChapterCache.bulkPut(current)
+  }).catch(() => undefined)
+  return compatible
 }
 
 /** The webChapterCache rows for one fetched chapter window. */
@@ -34,6 +85,8 @@ export function toLocalWebChapters(
     contentHash: chapter.contentHash,
     text: chapter.text,
     cachedAt,
+    ...(chapter.differingSources?.length ? { differingSources: chapter.differingSources } : {}),
+    ...(chapter.repairs?.length ? { repairs: chapter.repairs } : {}),
   }))
 }
 
@@ -64,67 +117,95 @@ type FetchChapter = (chapterIndex: number) => Promise<WebSourceChapterWindow>
 
 /** Hashes of chapters `center` .. `center + after` as the server now serves them; server cache only. */
 export type FetchChapterHashes = (center: number, after: number) => Promise<{
-  chapters: Array<{ index: number; contentHash: string; sourceUrl?: string }>
+  chapters: Array<{ index: number; contentHash: string; sourceUrl?: string; differingSources?: DifferingSource[]; repairs?: RepairRange[] }>
 }>
 
 /** Widest window one hash or cached-only request may cover (the server caps each side at 100). */
 const HASH_WINDOW_AFTER = 100
 
+interface ServedComparison {
+  /** Device rows whose text the server now serves differently. */
+  changed: Set<number>
+  /** Per device row: the other sources whose copy the server reports as another edition. */
+  differing: Record<number, DifferingSource[]>
+  /** Per device row: the runs the server filled in from other sources. */
+  repairs: Record<number, RepairRange[]>
+}
+
 /**
- * Device rows in `from` .. `to` whose text the server now serves differently, e.g. after
- * cross-source missing-text repair filled it in. Rows without a stored hash are left alone.
+ * Compares device rows in `from` .. `to` with what the server now serves, e.g. after
+ * cross-source missing-text repair filled text in. Rows without a stored hash are left alone.
  */
-async function changedDeviceIndices(
+async function compareWithServed(
   rows: LocalWebChapter[],
   fetchHashes: FetchChapterHashes,
   from: number,
   to: number,
-): Promise<Set<number>> {
+): Promise<ServedComparison> {
   const local = new Map(rows
     .filter(row => row.chapterIndex >= from && row.chapterIndex <= to && row.contentHash)
     .map(row => [row.chapterIndex, row]))
-  const changed = new Set<number>()
-  if (local.size === 0) return changed
+  const result: ServedComparison = { changed: new Set(), differing: {}, repairs: {} }
+  if (local.size === 0) return result
   for (let center = from; center <= to; center += HASH_WINDOW_AFTER + 1) {
     const { chapters } = await fetchHashes(center, Math.min(HASH_WINDOW_AFTER, to - center))
     for (const served of chapters) {
       const row = local.get(served.index)
-      if (!row || row.contentHash === served.contentHash) continue
+      if (!row) continue
       if (served.sourceUrl && row.sourceUrl && served.sourceUrl !== row.sourceUrl) continue
-      changed.add(served.index)
+      result.differing[served.index] = served.differingSources ?? []
+      result.repairs[served.index] = served.repairs ?? []
+      if (row.contentHash !== served.contentHash) result.changed.add(served.index)
     }
   }
-  return changed
+  return result
+}
+
+const sameList = (a: unknown[] | undefined, b: unknown[]) => JSON.stringify(a ?? []) === JSON.stringify(b)
+
+export interface RevalidationResult {
+  /** Device rows rewritten with the text the server now serves. */
+  updated: LocalWebChapter[]
+  /** For each device chapter compared: the sources whose copy is another edition (empty when none). */
+  differing: Record<number, DifferingSource[]>
+  /** For each device chapter compared: the runs filled in from other sources (empty when none). */
+  repairs: Record<number, RepairRange[]>
 }
 
 /**
- * Brings device chapters in `range` up to the text the server now serves. Only rows whose
- * served hash changed are refetched, from the server cache. Returns the updated indices.
+ * Brings device chapters in `range` up to what the server now serves. Rows whose served
+ * hash changed are refetched from the server cache; the other-edition sources are stored
+ * on every compared row.
  */
 export async function revalidateWebChapters(
   book: Book,
   range: { from: number; to: number },
   fetch: { fetchHashes: FetchChapterHashes; fetchCachedWindow: FetchChapter },
-): Promise<number[]> {
-  const rows = compatibleCachedWebChapters(
-    await db.webChapterCache.where('bookId').equals(book.id).toArray(),
-    book.chapters ?? [],
-  )
-  const changed = await changedDeviceIndices(rows, fetch.fetchHashes, Math.max(0, range.from), range.to)
-  if (changed.size === 0) return []
-  const updated: number[] = []
+): Promise<RevalidationResult> {
+  const rows = await readDeviceWebChapters(book.id, book.chapters ?? [])
+  const { changed, differing, repairs } = await compareWithServed(rows, fetch.fetchHashes, Math.max(0, range.from), range.to)
+  const relabeled = rows
+    .filter(row => differing[row.chapterIndex] && !changed.has(row.chapterIndex)
+      && (!sameList(row.differingSources, differing[row.chapterIndex]) || !sameList(row.repairs, repairs[row.chapterIndex])))
+    .map(({ differingSources: _sources, repairs: _repairs, ...row }) => ({
+      ...row,
+      ...(differing[row.chapterIndex].length > 0 ? { differingSources: differing[row.chapterIndex] } : {}),
+      ...(repairs[row.chapterIndex].length > 0 ? { repairs: repairs[row.chapterIndex] } : {}),
+    }))
+  if (relabeled.length > 0) await db.webChapterCache.bulkPut(relabeled)
+  const updated: LocalWebChapter[] = []
   const pending = [...changed].sort((a, b) => a - b)
   while (pending.length > 0) {
     const { chapters } = await fetch.fetchCachedWindow(pending[0])
-    const fresh = chapters.filter(chapter => changed.has(chapter.index))
+    const fresh = toLocalWebChapters(book.id, chapters.filter(chapter => changed.has(chapter.index)), new Date().toISOString())
     if (fresh.length > 0) {
-      await db.webChapterCache.bulkPut(toLocalWebChapters(book.id, fresh, new Date().toISOString()))
-      updated.push(...fresh.map(chapter => chapter.index))
+      await db.webChapterCache.bulkPut(fresh)
+      updated.push(...fresh)
     }
     const covered = pending[0] + CACHED_DOWNLOAD_WINDOW - 1
     while (pending.length > 0 && pending[0] <= covered) pending.shift()
   }
-  return updated.sort((a, b) => a - b)
+  return { updated: updated.sort((a, b) => a.chapterIndex - b.chapterIndex), differing, repairs }
 }
 
 export interface WebDownloadPrefetch {
@@ -384,15 +465,14 @@ export async function startWebBookDownload(
   let deviceIndices = new Set<number>()
   if (!refreshExisting) {
     try {
-      const cached = await db.webChapterCache.where('bookId').equals(book.id).toArray()
+      const compatible = await readDeviceWebChapters(book.id, chapters)
       if (record.cancel) return
-      const compatible = compatibleCachedWebChapters(cached, chapters)
       deviceIndices = new Set(compatible.map(row => row.chapterIndex))
       if (options.fetchChapterHashes && deviceIndices.size > 0) {
         // Best effort: without the check, device copies simply count as done.
         const last = targetChapters[targetChapters.length - 1].index
-        const changed = await changedDeviceIndices(compatible, options.fetchChapterHashes, requestedStart, last)
-          .catch(() => new Set<number>())
+        const { changed } = await compareWithServed(compatible, options.fetchChapterHashes, requestedStart, last)
+          .catch(() => ({ changed: new Set<number>() }))
         if (record.cancel) return
         for (const index of changed) deviceIndices.delete(index)
       }

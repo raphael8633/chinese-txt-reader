@@ -139,3 +139,18 @@ describe('PromptDialog', () => {
     expect(onCancel).toHaveBeenCalled()
   })
 })
+
+describe('DialogShell focus', () => {
+  it.each(['confirm', 'prompt'] as const)('returns focus to the element that opened the %s dialog when it closes', (kind) => {
+    const opener = document.createElement('button')
+    document.body.appendChild(opener)
+    opener.focus()
+    const { unmount } = render(kind === 'confirm'
+      ? <ConfirmDialog title="t" message="m" onCancel={() => undefined} onConfirm={() => undefined} />
+      : <PromptDialog title="t" onCancel={() => undefined} onSubmit={() => undefined} />)
+    expect(document.activeElement).not.toBe(opener)
+    unmount()
+    expect(document.activeElement).toBe(opener)
+    opener.remove()
+  })
+})

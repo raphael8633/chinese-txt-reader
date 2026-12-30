@@ -1,4 +1,5 @@
 import Dexie, { type Table } from 'dexie'
+import type { DifferingSource, RepairMark, RepairRange } from './api.js'
 
 export interface LocalBook {
   bookId: string
@@ -35,6 +36,10 @@ export interface LocalWebChapter {
   contentHash?: string
   text: string
   cachedAt: string
+  /** Other sources of the work whose copy of this chapter is another edition, as last served. */
+  differingSources?: DifferingSource[]
+  /** Runs of `text` filled in from other sources of the work, as last served. */
+  repairs?: RepairRange[]
 }
 
 export interface LocalProgress {
@@ -77,6 +82,8 @@ export interface LocalSettings {
   paragraphIndent: number
   fontWeight: number
   justifyText: boolean
+  repairMark: RepairMark
+  repairMarkColor: string
 }
 
 export class RaphReaderDb extends Dexie {

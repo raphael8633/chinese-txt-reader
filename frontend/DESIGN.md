@@ -28,7 +28,7 @@ shape:
 
 ## Principles
 - Chrome serves the text: no gradients, no glows, no decorative illustration.
-- Shadows only on layers floating above the page: `shadow-xl` for `Dialog` and the desktop `PanelOverlay` shell; `shadow-lg` for reader-view popovers and dialogs (progress conflict, stale shared progress, source switch) and the mobile toolbar drawer (`md:shadow-none` when docked); plain `shadow` for the floating TXT mismatch notice and the settings toggle knob. In-flow cards, rows and buttons get none; the library page has no shadows.
+- Shadows only on layers floating above the page: `shadow-xl` for `Dialog` and the desktop `PanelOverlay` shell; `shadow-lg` for reader-view popovers and dialogs (progress conflict, stale shared progress, source switch) and the mobile toolbar drawer (`md:shadow-none` when docked); plain `shadow` for the floating TXT mismatch notice, the end-of-book 已讀完 prompt and the settings toggle knob. In-flow cards, rows and buttons get none; the library page has no shadows.
 - Color carries meaning, never decoration: emerald = create/primary, cyan = confirm/info, amber = caution, red = destructive/error. Everything else is neutral.
 - Outline buttons by default (`border` + transparent bg + hover tint); only the single primary action on a screen is filled.
 - Copy is zh-Hant; keep English technical labels (TXT, PWA, URL) as-is.
@@ -38,6 +38,8 @@ shape:
 - Alert banner: `role="alert" rounded border p-3` with warning or destructive palette; action buttons inside use the same hue outline.
 - Panels (settings, chapters): reuse `PanelOverlay` + sticky tabs; do not create new modal patterns.
 - Reader opening state: the reading column stays `visibility: hidden` (rows still lay out for the restore) until the saved position is restored, at most 6 s; meanwhile a centered `role="status"` line in the reader's own text color at 60% opacity. No spinner or bar.
+- Repair marks (text filled in from other sources): painted with the CSS Custom Highlight API over the paragraph's single text node, never as wrapping elements, so layout and progress anchors stay put. Style and color are user settings (主題 → 補字標示); colors come only from the 橘 #d9480f／藍 #1c7ed6／綠 #2f9e44 swatches, chosen to read on every theme preset.
+- 已讀完 section (library, below the shelf): a full-width neutral outline toggle `已讀完 · N 本` with `aria-expanded`, collapsed by default, open state per device; its cards are ordinary book cards. Chapters published since marking show as cyan meta text `+N 新章`.
 - External link row (library footer): `border-t border-neutral-800` divider, then a full-width neutral outline `<a>` with a trailing `↗` in neutral-500; opens in a new tab.
 
 ## Don't

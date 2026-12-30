@@ -685,8 +685,9 @@ describe('WebSourceService cross-source supplements', () => {
     })
     const refreshed = await service.refreshFromSource('reader', 'primary')
     expect(manifest(db).map((row) => row.chapter_key)).toEqual(['hj:/c/2', 'hj:/c/3', 'hj:/c/4'])
-    expect(refreshed.warnings?.join('\n')).toContain('第133章 夜談（為盟主“A狼老師”加更）')
-    expect(refreshed.warnings?.join('\n')).toContain('暫未補入')
+    const warning = refreshed.warnings?.find((text) => text.includes('第133章 夜談（為盟主“A狼老師”加更）'))
+    expect(warning).toContain('來源目錄已找不到原插入位置')
+    expect(warning).toContain('暫未補入')
     expect(db.prepare('SELECT status FROM web_book_supplements').all()).toEqual([{ status: 'active' }])
     db.close()
   })
@@ -924,6 +925,34 @@ describe('WebSourceService cross-source supplements', () => {
     const refreshed = await service.refreshFromSource('reader', 'primary')
     expect(manifest(db).map((row) => row.chapter_key)).toEqual(['hj:/c/1', 'hj:/c/2', 'hj:/c/3', 'cz:/c/4', 'cz:/c/5'])
     expect((refreshed.warnings ?? []).filter((warning) => warning.startsWith('補章'))).toEqual([])
+    db.close()
+  })
+
+  it('warns that the source grew past the old end of the book when an end-of-book supplement can no longer be ordered', async () => {
+    const db = initDb(':memory:')
+    const primaryChapters = [hj(1, '第一章 甲'), hj(2, '第二章 乙'), hj(3, '完本感言')]
+    seedBook(db, { id: 'primary', providerId: 'hj', host: 'hj.test', chapters: primaryChapters })
+    seedBook(db, { id: 'donor', providerId: 'cz', host: 'cz.test', chapters: [
+      cz(1, '第1章 甲'), cz(2, '第2章 乙'), cz(3, '完本感言'), cz(4, '番外二：一統天下'),
+    ] })
+    const hjProvider = provider('hj', 'hj.test')
+    const service = new WebSourceService({ db, providers: [hjProvider, provider('cz', 'cz.test')], now: () => NOW })
+    pinPrimary(db)
+    const preview = await service.previewSupplements('reader', 'primary')
+    expect(preview.candidates.map((candidate) => [candidate.title, candidate.atEnd])).toEqual([['番外二：一統天下', true]])
+    await service.applySupplements('reader', 'primary', { previewToken: preview.previewToken, candidateIds: preview.candidates.map((c) => c.id) })
+
+    hjProvider.parseChapterList = vi.fn().mockResolvedValue({
+      title: '大奉打更人', sourceUrl: 'https://hj.test/book', providerId: 'hj',
+      chapters: [...primaryChapters, hj(4, '番外一：劫後')]
+        .map((chapter, index) => ({ index, title: chapter.title, url: chapter.url, chapterKey: chapter.key })),
+    })
+    const refreshed = await service.refreshFromSource('reader', 'primary')
+    expect(manifest(db).map((row) => row.chapter_key)).toEqual(['hj:/c/1', 'hj:/c/2', 'hj:/c/3', 'hj:/c/4'])
+    const warning = refreshed.warnings?.find((text) => text.includes('番外二：一統天下'))
+    expect(warning).toContain('來源已在原書末之後新增其他章節，無法確定順序')
+    expect(warning).toContain('暫未補入')
+    expect(db.prepare('SELECT status FROM web_book_supplements').all()).toEqual([{ status: 'active' }])
     db.close()
   })
 

@@ -524,6 +524,35 @@ describe('webDownloadManager resume and server-cached batches', () => {
     })
   }
 
+  it('counts device chapters downloaded under a shifted manifest as done and re-keys them on the device', async () => {
+    // Downloaded when the manifest still held chapter "x/removed" at index 1.
+    await db.webChapterCache.bulkPut(toLocalWebChapters(BOOK_ID, [
+      { index: 0, title: '一', sourceUrl: 'https://x.test/0', text: '內容0' },
+      { index: 1, title: '刪', sourceUrl: 'https://x.test/removed', text: '已刪' },
+      { index: 2, title: '二', sourceUrl: 'https://x.test/1', text: '內容1' },
+      { index: 3, title: '三', sourceUrl: 'https://x.test/2', text: '內容2' },
+    ], '2026-11-29T00:00:00.000Z'))
+    const book: Book = {
+      ...webBook(3),
+      chapters: [0, 1, 2].map(index => ({ index, title: `第${index + 1}章`, sourceUrl: `https://x.test/${index}` })),
+    }
+    const fetchChapter = vi.fn(async (): Promise<WebSourceChapterWindow> => ({ chapters: [] }))
+
+    await startWebBookDownload(book, fetchChapter, { missingOnly: false })
+    await settle()
+
+    expect(fetchChapter).not.toHaveBeenCalled()
+    expect(getDownloadState(BOOK_ID)?.status).toBe('completed')
+    const stored = (await db.webChapterCache.where('bookId').equals(BOOK_ID).toArray())
+      .sort((a, b) => a.chapterIndex - b.chapterIndex)
+      .map(row => [row.chapterIndex, row.sourceUrl, row.text])
+    expect(stored).toEqual([
+      [0, 'https://x.test/0', '內容0'],
+      [1, 'https://x.test/1', '內容1'],
+      [2, 'https://x.test/2', '內容2'],
+    ])
+  })
+
   it('resumes an interrupted full download from the chapters already on the device', async () => {
     await seedDeviceChapters([0, 1, 2, 3, 4])
     let release: () => void = () => {}
@@ -647,14 +676,49 @@ describe('webDownloadManager served-text revalidation', () => {
     await seedHashedChapters([0, 1, 2, 3, 4, 5, 6, 7, 8, 9])
     const { hashes, cachedWindow } = server(new Set([2, 4, 9]))
 
-    const updated = await revalidateWebChapters(webBook(), { from: 1, to: 5 }, { fetchHashes: hashes, fetchCachedWindow: cachedWindow })
+    const { updated } = await revalidateWebChapters(webBook(), { from: 1, to: 5 }, { fetchHashes: hashes, fetchCachedWindow: cachedWindow })
 
-    expect(updated).toEqual([2, 4])
+    expect(updated.map(row => [row.chapterIndex, row.text])).toEqual([[2, '修補2'], [4, '修補4']])
     expect(await deviceText(2)).toBe('修補2')
     expect(await deviceText(4)).toBe('修補4')
     expect(await deviceText(3)).toBe('內容3')
     expect(await deviceText(9)).toBe('內容9')
     expect(cachedWindow).toHaveBeenCalledTimes(1)
+  })
+
+  it("reports and stores which other sources' copy of each chapter is another edition", async () => {
+    await seedHashedChapters([0, 1, 2, 3])
+    await db.webChapterCache.update([BOOK_ID, 1], { differingSources: [{ bookId: 'gone', providerId: 'x', sourceUrl: null }] })
+    const other = [{ bookId: 'uu', providerId: 'site-f', sourceUrl: 'https://uu.test/book' }]
+    const hashes = vi.fn(async () => ({
+      chapters: [0, 1, 2, 3].map(index => ({ index, contentHash: `h-${index}`, ...(index === 2 ? { differingSources: other } : {}) })),
+    }))
+    const cachedWindow = vi.fn(async (): Promise<WebSourceChapterWindow> => ({ chapters: [] }))
+
+    const result = await revalidateWebChapters(webBook(), { from: 0, to: 3 }, { fetchHashes: hashes, fetchCachedWindow: cachedWindow })
+
+    expect(result).toEqual({ updated: [], differing: { 0: [], 1: [], 2: other, 3: [] }, repairs: { 0: [], 1: [], 2: [], 3: [] } })
+    expect(cachedWindow).not.toHaveBeenCalled()
+    expect((await db.webChapterCache.get([BOOK_ID, 2]))?.differingSources).toEqual(other)
+    expect((await db.webChapterCache.get([BOOK_ID, 1]))?.differingSources).toBeUndefined()
+    expect(await deviceText(2)).toBe('內容2')
+  })
+
+  it('stores where filled-in text sits on device rows whose text is unchanged, and reports it', async () => {
+    await seedHashedChapters([0, 1, 2])
+    await db.webChapterCache.update([BOOK_ID, 0], { repairs: [{ start: 0, end: 1 }] })
+    const hashes = vi.fn(async () => ({
+      chapters: [0, 1, 2].map(index => ({ index, contentHash: `h-${index}`, ...(index === 1 ? { repairs: [{ start: 1, end: 3 }] } : {}) })),
+    }))
+    const cachedWindow = vi.fn(async (): Promise<WebSourceChapterWindow> => ({ chapters: [] }))
+
+    const result = await revalidateWebChapters(webBook(), { from: 0, to: 2 }, { fetchHashes: hashes, fetchCachedWindow: cachedWindow })
+
+    expect(result.repairs).toEqual({ 0: [], 1: [{ start: 1, end: 3 }], 2: [] })
+    expect(result.updated).toEqual([])
+    expect((await db.webChapterCache.get([BOOK_ID, 1]))?.repairs).toEqual([{ start: 1, end: 3 }])
+    expect((await db.webChapterCache.get([BOOK_ID, 0]))?.repairs).toBeUndefined()
+    expect(await deviceText(1)).toBe('內容1')
   })
 
   it('does nothing when no device row in range has a hash to compare', async () => {
@@ -663,7 +727,8 @@ describe('webDownloadManager served-text revalidation', () => {
     ))
     const { hashes, cachedWindow } = server(new Set([0]))
 
-    expect(await revalidateWebChapters(webBook(), { from: 0, to: 5 }, { fetchHashes: hashes, fetchCachedWindow: cachedWindow })).toEqual([])
+    expect(await revalidateWebChapters(webBook(), { from: 0, to: 5 }, { fetchHashes: hashes, fetchCachedWindow: cachedWindow }))
+      .toEqual({ updated: [], differing: {}, repairs: {} })
     expect(cachedWindow).not.toHaveBeenCalled()
     expect(await deviceText(0)).toBe('舊列')
   })
@@ -702,6 +767,41 @@ describe('webChapterCache row helpers', () => {
     const rows = [row(3, 'https://any.test/3'), row(1), row(2)]
     expect(compatibleCachedWebChapters(rows, chapters)).toEqual([row(3, 'https://any.test/3'), row(1)])
     expect(compatibleCachedWebChapters(rows, [])).toEqual([])
+  })
+
+  it('re-indexes a row by its sourceUrl when the manifest shifted after a mid-book removal', () => {
+    // Device rows were downloaded under a manifest that still held chapter "removed" at index 1.
+    const chapters = [
+      { index: 0, sourceUrl: 'https://x.test/a' },
+      { index: 1, sourceUrl: 'https://x.test/c' },
+      { index: 2, sourceUrl: 'https://x.test/d' },
+    ]
+    const rows = [row(0, 'https://x.test/a'), row(1, 'https://x.test/removed'), row(2, 'https://x.test/c'), row(3, 'https://x.test/d')]
+    expect(compatibleCachedWebChapters(rows, chapters)).toEqual([
+      row(0, 'https://x.test/a'),
+      { ...row(2, 'https://x.test/c'), chapterIndex: 1 },
+      { ...row(3, 'https://x.test/d'), chapterIndex: 2 },
+    ])
+  })
+
+  it('keeps the newest row when two device rows carry the same sourceUrl', () => {
+    const chapters = [{ index: 0, sourceUrl: 'https://x.test/a' }, { index: 1, sourceUrl: 'https://x.test/b' }]
+    const stale = row(2, 'https://x.test/b')
+    const fresh = { ...row(1, 'https://x.test/b'), text: '新內文', cachedAt: '2026-12-01T00:00:00Z' }
+    expect(compatibleCachedWebChapters([stale, fresh], chapters)).toEqual([fresh])
+    expect(compatibleCachedWebChapters([fresh, stale], chapters)).toEqual([fresh])
+  })
+
+  it('keeps where filled-in text sits on a fetched chapter\'s cache row', () => {
+    expect(toLocalWebChapters(BOOK_ID, [{ index: 1, title: '第二章', text: '二三', repairs: [{ start: 1, end: 2 }] }], 't')[0].repairs)
+      .toEqual([{ start: 1, end: 2 }])
+    expect(toLocalWebChapters(BOOK_ID, [{ index: 1, title: '第二章', text: '二' }], 't')[0]).not.toHaveProperty('repairs')
+  })
+
+  it('keeps the sources a fetched chapter differs from on its cache row', () => {
+    const other = [{ bookId: 'uu', providerId: 'site-f', sourceUrl: 'https://uu.test/book' }]
+    expect(toLocalWebChapters(BOOK_ID, [{ index: 1, title: '第二章', text: '二', differingSources: other }], 't')[0].differingSources)
+      .toEqual(other)
   })
 
   it('maps a fetched chapter window to cache rows stamped with one cachedAt', () => {

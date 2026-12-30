@@ -1,3 +1,4 @@
+import type { SupplementAmbiguityReason } from '../../shared/src/supplementAmbiguity.js'
 import { AuthExpiredError, SharedProgressStaleError, SourceBusyError, SupplementPreviewStaleError } from './errors.js'
 
 export interface WarningDetail {
@@ -34,6 +35,15 @@ export interface Book {
   warnings?: string[]
   warningDetails?: WarningDetail[]
   debugMessages?: string[]
+  /** 已讀完 mark; set on every edition of a work together. */
+  finished?: BookFinished | null
+}
+
+export interface BookFinished {
+  at: string
+  /** Chapter count and last chapter key when marked, to count chapters published since. */
+  chapterCount: number
+  lastChapterKey: string | null
 }
 
 export interface Chapter {
@@ -226,7 +236,7 @@ export interface WebSourceSupplementCandidate {
 export interface WebSourceSupplementAmbiguity {
   donorBookId: string
   donorDisplayName: string
-  reason: string
+  reason: SupplementAmbiguityReason
   donorTitles: string[]
   primaryTitles: string[]
   afterTitle: string | null
@@ -329,6 +339,13 @@ export async function searchWebSources(title: string): Promise<WebSourceSearchRe
   return res.json()
 }
 
+/** Another source of the same work (a book id) whose copy of a chapter is a different edition. */
+export interface DifferingSource {
+  bookId: string
+  providerId: string | null
+  sourceUrl: string | null
+}
+
 export interface WebSourceChapterContent {
   index: number
   title: string
@@ -336,6 +353,16 @@ export interface WebSourceChapterContent {
   sourceTimestamp?: string
   contentHash?: string
   text: string
+  /** Other sources of the work whose copy of this chapter is another edition. */
+  differingSources?: DifferingSource[]
+  /** Runs of `text` filled in from other sources of the work. */
+  repairs?: RepairRange[]
+}
+
+/** A run of chapter text, as UTF-16 offsets with `end` exclusive. */
+export interface RepairRange {
+  start: number
+  end: number
 }
 
 export interface WebSourceChapterWindow {
@@ -367,7 +394,7 @@ export async function fetchWebSourceChapterHashes(
   bookId: string,
   center: number,
   after: number,
-): Promise<{ chapters: Array<{ index: number; sourceUrl: string; contentHash: string }> }> {
+): Promise<{ chapters: Array<{ index: number; sourceUrl: string; contentHash: string; differingSources?: DifferingSource[]; repairs?: RepairRange[] }> }> {
   const params = new URLSearchParams({ center: String(center), before: '0', after: String(after) })
   const res = await request(
     `/web-sources/${encodeURIComponent(bookId)}/chapter-hashes?${params.toString()}`,
@@ -433,6 +460,15 @@ export async function renameBook(id: string, title: string): Promise<Book> {
   return res.json()
 }
 
+/** Moves the whole work (every edition) to or from 已讀完. */
+export async function setBookFinished(id: string, finished: boolean): Promise<void> {
+  await request(`/books/${id}/finished`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ finished }),
+  })
+}
+
 export async function deleteBook(id: string): Promise<void> {
   await request(`/books/${id}`, { method: 'DELETE' })
 }
@@ -470,7 +506,12 @@ export interface ReaderSettings {
   paragraphIndent: number
   fontWeight: number
   justifyText: boolean
+  /** How text filled in from other sources is marked on the reading page. */
+  repairMark: RepairMark
+  repairMarkColor: string
 }
+
+export type RepairMark = 'none' | 'color' | 'underline' | 'background'
 
 export async function getBookContent(id: string): Promise<string> {
   const res = await request(`/books/${id}/content`)

@@ -262,6 +262,12 @@ describe('detectSupplementCandidates', () => {
     expect(result.matchedCount).toBe(3)
   })
 
+  it('keeps the book title in normalizeChapterName; only the detection key removes it', () => {
+    // Progress mapping, preferred-source ranking and retirement use normalizeChapterName directly.
+    expect(normalizeChapterName('第230章 藍白社長空缺！')).not.toBe(normalizeChapterName('第219章 長空缺！'))
+    expect(normalizeChapterName.length).toBe(1)
+  })
+
   it('does not strip a one-character book title out of chapter names', () => {
     const primary = chapters('a', ['第1章 甲', '第2章 道心', '第3章 乙'])
     const donor = chapters('b', ['第1章 甲', '第2章 心', '第3章 乙'])
@@ -517,12 +523,37 @@ describe('cross-source supplement detection rules', () => {
     }
   })
 
+  it('appends an unnumbered 外傳 like an unnumbered 番外, but an 外傳 apology stays an author note', () => {
+    const primary = chapters('hj', ['第一章 甲', '第二章 乙', '完本感言'])
+    for (const extra of ['外傳 前塵', '外传 前尘']) {
+      const result = detectSupplementCandidates(primary, chapters('cz', ['第1章 甲', '第2章 乙', '完本感言', extra]))
+      expect(result.candidates.map((candidate) => [candidate.title, candidate.anchorAfter.title, candidate.anchorBefore]), extra)
+        .toEqual([[extra, '完本感言', null]])
+    }
+    const apology = detectSupplementCandidates(primary, chapters('cz', ['第1章 甲', '第2章 乙', '完本感言', '外傳道歉']))
+    expect(apology.candidates).toEqual([])
+    expect(apology.excludedNotes).toEqual(['外傳道歉'])
+    expect(isStoryChapterTitle('外傳道歉')).toBe(false)
+  })
+
   it('strips square-bracket notes, a bare 第N更 and 加更/求月票/求訂閱/求推薦票 suffixes from chapter names', () => {
     expect(normalizeChapterName('第10章 [求票] 夜談')).toBe(normalizeChapterName('夜談'))
     expect(normalizeChapterName('第28章 拍死我這隻螻蟻 第二更')).toBe(normalizeChapterName('第二十八章 拍死我這只螻蟻'))
     for (const title of ['第5章 夜談加更', '第5章 夜談求月票', '第5章 夜談求訂閱', '第5章 夜談求推薦票']) {
       expect(normalizeChapterName(title), title).toBe(normalizeChapterName('夜談'))
     }
+  })
+
+  it('strips a 求票 suffix after a chapter name, but a title that is only a vote plea stays an author note', () => {
+    for (const title of ['第5章 夜談求票', '第5章 夜談 求票', '第5章 夜談求票加更']) {
+      expect(normalizeChapterName(title), title).toBe(normalizeChapterName('夜談'))
+      expect(isStoryChapterTitle(title), title).toBe(true)
+    }
+    for (const title of ['第5章 求票', '第5章 ，求票', '第5章 求求票', '第5章 求票加更', '第5章 求票感言']) {
+      expect(isStoryChapterTitle(title), title).toBe(false)
+    }
+    // The plea-only name stays as written, so progress keeps mapping onto it by name.
+    expect(normalizeChapterName('第5章 求票')).toBe('求票')
   })
 
   it('keeps numerals as written in normalizeChapterName, so retirement does not unify 一個/1個', () => {

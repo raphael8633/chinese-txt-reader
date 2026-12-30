@@ -147,6 +147,10 @@ describe('splitParagraphs', () => {
   it('p-open-split splits on self-closing p markers', () => {
     expect(splitParagraphs('head<p>甲<p>乙', 'p-open-split')).toEqual(['head', '甲', '乙'])
   })
+
+  it('p-close-lines ends a line at each closing p as well as at br', () => {
+    expect(splitParagraphs('<p>甲</p>乙<br>丙', 'p-close-lines')).toEqual(['甲', '乙', '丙'])
+  })
 })
 
 describe('extractSearchHits', () => {
@@ -185,6 +189,18 @@ describe('extractSearchHits', () => {
       titleSub: /<div\b[^>]*class\s*=\s*"[^"]*\bname\b[^"]*"[^>]*>([\s\S]*?)<\/div>/i,
       limit: 1,
     })).toEqual([{ providerId: 'demo', title: '甲', url: 'https://site.example/read/1/' }])
+  })
+
+  it('returns at most 10 hits when no limit is given', () => {
+    const many = Array.from({ length: 12 }, (_, i) => `<a href="/read/${i + 1}/">第${i + 1}本</a>`).join('')
+    const hits = extractSearchHits(many, {
+      baseUrl: 'https://site.example/search',
+      providerId: 'demo',
+      hostPattern: () => true,
+      pathPattern: /^\/read\/(\d+)\/$/,
+      hitUrl: (origin, captures) => `${origin}/read/${captures[0]}/`,
+    })
+    expect(hits.map((hit) => hit.title)).toEqual(Array.from({ length: 10 }, (_, i) => `第${i + 1}本`))
   })
 
   it('skips hrefs that cannot be resolved into a url', () => {

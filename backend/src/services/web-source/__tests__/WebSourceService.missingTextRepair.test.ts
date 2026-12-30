@@ -80,10 +80,21 @@ describe('WebSourceService cross-source missing-text repair', () => {
     db.close()
   })
 
+  it('locates the filled-in text in the served chapter, in the window and the hash list', async () => {
+    const { db, service } = setup({ work: true })
+    const window = await service.readChapterWindow('u', 'uu', { center: 1, before: 0, after: 0, cachedOnly: true })
+    const [chapter] = window.chapters
+    expect(chapter.repairs?.map(({ start, end }) => chapter.text.slice(start, end))).toEqual(['小臥室，將其鎖在床上說'])
+    const hashes = await service.readChapterHashes('u', 'uu', { center: 1, before: 0, after: 0 })
+    expect(hashes.chapters[0].repairs).toEqual(chapter.repairs)
+    db.close()
+  })
+
   it('leaves a book outside any work as fetched', async () => {
     const { db, service } = setup({ work: false })
     const window = await service.readChapterWindow('u', 'uu', { center: 1, before: 0, after: 0, cachedOnly: true })
     expect(window.chapters[0].text).toBe(LOSSY)
+    expect(window.chapters[0].repairs).toBeUndefined()
     db.close()
   })
 
@@ -102,8 +113,31 @@ describe('WebSourceService cross-source missing-text repair', () => {
     const { db, service } = setup({ work: true })
     const hashes = await service.readChapterHashes('u', 'uu', { center: 0, before: 0, after: 5 })
     expect(hashes.chapters).toEqual([
-      { index: 1, sourceUrl: 'https://uu.test/uu/1', contentHash: createHash('sha256').update(REPAIRED).digest('hex') },
+      {
+        index: 1,
+        sourceUrl: 'https://uu.test/uu/1',
+        contentHash: createHash('sha256').update(REPAIRED).digest('hex'),
+        repairs: [{ start: 24, end: 35 }],
+      },
     ])
+    db.close()
+  })
+
+  it('names the sources whose same chapter is another edition, and none for a matching one', async () => {
+    const { db, service } = setup({ work: true })
+    const same = await service.readChapterWindow('u', 'uu', { center: 1, before: 0, after: 0, cachedOnly: true })
+    expect(same.chapters[0].differingSources).toBeUndefined()
+
+    db.prepare("UPDATE web_source_chapter_cache SET text = ? WHERE book_id = 'cz' AND source_url LIKE '%/2'")
+      .run('苟爺把整箱炸藥搬上了屋頂，海風呼嘯，所有人都在甲板上等待著那個瘋狂計畫的開始。')
+    const fresh = new WebSourceService({ db, providers: [provider('uu', 'uu.test'), provider('cz', 'cz.test')], now: () => SEEDED_AT })
+    const other = await fresh.readChapterWindow('u', 'uu', { center: 1, before: 0, after: 0, cachedOnly: true })
+    expect(other.chapters[0].text).toBe(LOSSY)
+    expect(other.chapters[0].differingSources).toEqual([{ bookId: 'cz', providerId: 'cz', sourceUrl: 'https://cz.test/cz' }])
+    const hashes = await fresh.readChapterHashes('u', 'uu', { center: 1, before: 0, after: 0 })
+    expect(hashes.chapters[0].differingSources).toEqual([{ bookId: 'cz', providerId: 'cz', sourceUrl: 'https://cz.test/cz' }])
+    // The hash covers the text alone, so a device copy is not reported stale over this.
+    expect(hashes.chapters[0].contentHash).toBe(createHash('sha256').update(LOSSY).digest('hex'))
     db.close()
   })
 })

@@ -14,6 +14,12 @@ interface DialogShellProps {
 export function DialogShell({ title, onClose, children, 'data-testid': testId, panelClassName }: DialogShellProps) {
   const titleId = `dialog-title-${title.replace(/\s+/g, '-')}`
 
+  // Runs before the wrapping dialog's own initial-focus effect, so it captures the opener.
+  useEffect(() => {
+    const opener = document.activeElement as HTMLElement | null
+    return () => opener?.focus?.()
+  }, [])
+
   useEffect(() => {
     function onKey(event: KeyboardEvent) {
       if (event.key === 'Escape') {

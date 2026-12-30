@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { applyMissingTextRepairs, findMissingTextRepairs } from '../missingTextRepair.js'
+import { applyMissingTextRepairs, findMissingTextRepairs, isOtherEdition } from '../missingTextRepair.js'
 
 // Real cases from the 2026-12-08 cross-source scan (《藍白社》site-f／site-a、《大奉打更人》site-b).
 const repaired = (primary: string, donors: string[]) =>
@@ -55,13 +55,43 @@ describe('findMissingTextRepairs', () => {
     expect(findMissingTextRepairs(`那外圍人員問道。\n\n${primary}`, [`那外圍人員問道。\n\n${donor}`])).toEqual([])
   })
 
-  it('leaves masked text alone instead of doubling it', () => {
-    const primary = '下一刻，眾人皆感覺到一**空氣凝固起來，裹住了一柄柄鋼劍。'
-    const donor = '下一刻，眾人皆感覺到一波波空氣凝固起來，裹住了一柄柄鋼劍。'
-    expect(findMissingTextRepairs(primary, [donor])).toEqual([])
+  it("replaces a masked word with the donor's text instead of doubling it", () => {
+    expect(repaired('下一刻，眾人皆感覺到一**空氣凝固起來，裹住了一柄柄鋼劍。', ['下一刻，眾人皆感覺到一波波空氣凝固起來，裹住了一柄柄鋼劍。']))
+      .toBe('下一刻，眾人皆感覺到一波波空氣凝固起來，裹住了一柄柄鋼劍。')
+    // 《藍白社》site-a 第353章 masks 狙擊; site-f has it.
+    expect(repaired('他從背後抽出了一把*槍，對準了遠處的那名刺客。', ['他從背後抽出了一把狙擊槍，對準了遠處的那名刺客。']))
+      .toBe('他從背後抽出了一把狙擊槍，對準了遠處的那名刺客。')
+    expect(repaired('他從背後抽出了一把＊＊槍，對準了遠處的那名刺客。', ['他從背後抽出了一把狙擊槍，對準了遠處的那名刺客。']))
+      .toBe('他從背後抽出了一把狙擊槍，對準了遠處的那名刺客。')
+  })
+
+  it("keeps the primary's punctuation around a mask and leaves masks no source can fill", () => {
+    expect(repaired('他猛地站起來大聲喊道：「**，你們都給我滾出去！」眾人一愣。', ['他猛地站起來大聲喊道：“混蛋，你們都給我滾出去！”眾人一愣。']))
+      .toBe('他猛地站起來大聲喊道：「混蛋，你們都給我滾出去！」眾人一愣。')
+    // The donor masks the same word, or has nothing there either.
     const masked = '你們還會記憶清除？是搜魂**嗎？陳默反而興奮起來了。'
-    const donorMasked = '你們還會記憶清除？是搜魂大法**嗎？陳默反而興奮起來了。'
-    expect(findMissingTextRepairs(masked, [donorMasked])).toEqual([])
+    expect(findMissingTextRepairs(masked, ['你們還會記憶清除？是搜魂大法**嗎？陳默反而興奮起來了。'])).toEqual([])
+    expect(findMissingTextRepairs('他猛地一發**力，將那塊巨石推下了山崖。', ['他猛地一發力，將那塊巨石推下了山崖。'])).toEqual([])
+  })
+
+  it('matches anchors across variant character forms such as 範/范 and 隻/只', () => {
+    expect(repaired('他們必須遵守這個規範才更能保護大家安全。', ['他們必須遵守這個規范我們才更能保護大家安全。']))
+      .toBe('他們必須遵守這個規範我們才更能保護大家安全。')
+    expect(repaired('一隻黑貓蹲在牆頭看著院子裡的人。', ['一只黑貓蹲在牆頭靜靜看著院子里的人。']))
+      .toBe('一隻黑貓蹲在牆頭靜靜看著院子裡的人。')
+  })
+
+  // 《藍白社》第二十五章：site-f／site-a 遮成 **，site-g（簡體）有原詞。
+  it("fills a traditional primary's mask from a simplified source, in traditional script", () => {
+    const primary = '「實在不行，你就說他叫**。好吧？就這麼辦吧，我還有事先走了，再見。」'
+    const donor = '“实在不行，你就说他叫雷锋。好吧？就这么办吧，我还有事先走了，再见。”'
+    expect(repaired(primary, [donor])).toBe('「實在不行，你就說他叫雷鋒。好吧？就這麼辦吧，我還有事先走了，再見。」')
+  })
+
+  it("fills a simplified primary's mask from a traditional source, in simplified script", () => {
+    const primary = '“什么做好事不留名，什么**，都分明是在嘲讽自己。”'
+    const donor = '「什麼做好事不留名，什麼雷鋒，都分明是在嘲諷自己。」'
+    expect(repaired(primary, [donor])).toBe('“什么做好事不留名，什么雷锋，都分明是在嘲讽自己。”')
   })
 
   it('ignores the OpenCC 著名 mis-conversion of 着', () => {
@@ -82,9 +112,40 @@ describe('findMissingTextRepairs', () => {
     expect(findMissingTextRepairs(primary, [donor])).toEqual([])
   })
 
+  it('never inserts site boilerplate from a source in the other script', () => {
+    const primary = '墨穷推开门走了进去，看见苟爷正坐在沙发上看电视。'
+    const donor = '墨窮推開門走了進去，手機版閱讀網址，看見苟爺正坐在沙發上看電視。'
+    expect(findMissingTextRepairs(primary, [donor])).toEqual([])
+  })
+
   it('does not insert across a line break', () => {
     const primary = '墨窮推開門走了進去。\n\n看見苟爺正坐在沙發上看電視。'
     const donor = '墨窮推開門走了進去。\n\n他愣了一下。\n\n看見苟爺正坐在沙發上看電視。'
+    expect(findMissingTextRepairs(primary, [donor])).toEqual([])
+  })
+
+  // 《藍白社》第四百九十一章 屠龍者：site-f／site-a 為「因為**。」，site-g 有「人禍」。
+  it('fills a mask that ends a paragraph', () => {
+    const primary = '與其說是天災，更多的其實是因為**。\n\n這邊的情況，社團也管不了。'
+    const donor = '与其说是天灾，更多的其实是因为人祸。\n\n这边的情况，社团也管不了。'
+    expect(repaired(primary, [donor])).toBe('與其說是天災，更多的其實是因為人禍。\n\n這邊的情況，社團也管不了。')
+  })
+
+  it('fills a mask that opens a paragraph', () => {
+    const primary = '尤為根本解決之根本解決。」\n\n***：「中國文字，既難載新事新理。」'
+    const donor = '尤為根本解決之根本解決。」\n\n魯迅：「中國文字，既難載新事新理。」'
+    expect(repaired(primary, [donor])).toBe('尤為根本解決之根本解決。」\n\n魯迅：「中國文字，既難載新事新理。」')
+  })
+
+  it("leaves a paragraph-end mask when the source's text sits on the other side of the break", () => {
+    const primary = '更多的其實是因為**。\n\n這邊的情況，社團也管不了。'
+    const donor = '更多的其實是因為。\n\n人禍這邊的情況，社團也管不了。'
+    expect(findMissingTextRepairs(primary, [donor])).toEqual([])
+  })
+
+  it('leaves a paragraph-end mask when the source has text on both sides of the break', () => {
+    const primary = '更多的其實是因為**。\n\n這邊的情況，社團也管不了。'
+    const donor = '更多的其實是因為人禍。\n\n他說這邊的情況，社團也管不了。'
     expect(findMissingTextRepairs(primary, [donor])).toEqual([])
   })
 
@@ -110,5 +171,24 @@ describe('findMissingTextRepairs', () => {
 
   it('leaves a gap whose six-character anchor differs from the donor in one character', () => {
     expect(findMissingTextRepairs('甲乙丙丁戊己庚辛壬癸子丑寅', ['甲乙丙丁戊己很長庚辛壬癸子卯寅'])).toEqual([])
+  })
+})
+
+describe('isOtherEdition', () => {
+  const base = '墨窮推開門走了進去，看見苟爺正坐在沙發上看電視。卡勒姆不耐煩地將墨窮扔進二樓小臥室，將其鎖在床上說道：「你怎麼又這麼自閉了！我不是給你買了新蠟筆嘛！」'
+
+  it('keeps one edition across lost words, punctuation and character forms', () => {
+    expect(isOtherEdition(base, base.replace('小臥室，將其鎖在床上', ''))).toBe(false)
+    expect(isOtherEdition(base, base.replace(/裡/g, '里').replace('「', '“').replace('」', '”').replace('麼', '么'))).toBe(false)
+  })
+
+  it('keeps one edition across a simplified copy', () => {
+    const simplified = '墨穷推开门走了进去，看见苟爷正坐在沙发上看电视。卡勒姆不耐烦地将墨穷扔进二楼小卧室，将其锁在床上说道：“你怎么又这么自闭了！我不是给你买了新蜡笔嘛！”'
+    expect(isOtherEdition(base, simplified)).toBe(false)
+  })
+
+  it('tells apart a rewritten chapter', () => {
+    const rewritten = '墨窮推開門走了進去。屋裡空無一人，只有一台舊電視機還開著，畫面上滿是雪花。他關掉電視，轉身上樓，發現臥室的門被人從裡面反鎖了。'
+    expect(isOtherEdition(base, rewritten)).toBe(true)
   })
 })

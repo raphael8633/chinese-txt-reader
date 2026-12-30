@@ -20,6 +20,11 @@ export type TitleDef = {
   selectors: TitleSelectorDef[]
   /** Applied in order to the first *matched* selector's text (an empty match still wins). */
   strips: RegExp[]
+  /**
+   * The site writes simplified Chinese: the book title is converted to traditional so the
+   * book shares a title (and so a reading work) with its zh-Hant sources.
+   */
+  toTraditional?: boolean
 }
 
 /** Tried in order; `last` takes the final match rather than the first (site-e's `</div>`). */
@@ -167,6 +172,7 @@ export type SiteDef = {
   /**
    * Promo/domain-notice paragraphs to drop. A pattern must match the whole paragraph (it is
    * applied as `^(?:…)$`), so story paragraphs that merely mention the same words survive.
+   * A `paragraphFallback` block has no paragraphs, so it is matched line by line.
    */
   lineFilters?: RegExp[]
   /** When the paragraph split finds nothing, publish the block's plain text (site-d). */
@@ -180,7 +186,8 @@ export type SiteDef = {
   pacing?: HostPacingConfig
 }
 
-const FORBIDDEN_HEADERS = new Set(['cookie', 'authorization', 'host'])
+// user-agent: the backend default UA is the one Cloudflare lets through (site-f answers a browser UA with 403).
+const FORBIDDEN_HEADERS = new Set(['cookie', 'authorization', 'host', 'user-agent'])
 
 /**
  * SiteDefs are module singletons, so a stateful (`g`/`y`) regex would leak `lastIndex`

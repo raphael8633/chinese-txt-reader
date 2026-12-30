@@ -1,3 +1,4 @@
+import type { SupplementAmbiguityReason } from '../../../../shared/src/supplementAmbiguity.js'
 import type Database from 'better-sqlite3'
 import { createHash, randomUUID } from 'node:crypto'
 import { CHAPTER_NUMERAL_CLASS, parseChapterOrdinal } from '../../utils/chapterOrdinal.js'
@@ -16,7 +17,8 @@ import { UnsupportedWebSourceError, type ParsedWebSource, type WebSourceChapter,
 import { summarizeSequenceWarnings, type WarningDetail } from './sequenceWarningSummary.js'
 import { analyzeChapterSequence } from './sequenceAnalysis.js'
 import { toSimplifiedQuery } from './textConversion.js'
-import { applyMissingTextRepairs, findMissingTextRepairs, type MissingTextRepair } from './missingTextRepair.js'
+import { applyMissingTextRepairs, findMissingTextRepairs, isOtherEdition, type MissingTextRepair } from './missingTextRepair.js'
+import { repairedRanges, type RepairRange } from './repairRanges.js'
 import {
   ChapterPrefetchAbandonedError,
   ChapterPrefetcher,
@@ -219,14 +221,24 @@ export type WebSourceBookView = {
   debugMessages?: string[]
 }
 
+/** Another source of the work whose copy of a chapter is a different edition. */
+export type DifferingSource = { bookId: string; providerId: string | null; sourceUrl: string | null }
+
+type RepairDonorBook = { id: string; providerId: string | null; sourceUrl: string | null }
+
 export type WebSourceChapterWindow = {
   chapters: Array<{
     index: number
     title: string
     sourceUrl: string
     sourceTimestamp: string
+    /** Hash of `text` alone. */
     contentHash: string
     text: string
+    /** Sources of the same work whose copy of this chapter is another edition; absent when none. */
+    differingSources?: DifferingSource[]
+    /** Runs of `text` filled in from other sources of the work; absent when none. */
+    repairs?: RepairRange[]
   }>
 }
 
@@ -298,8 +310,7 @@ export type WebSourceSupplementCandidate = {
 export type WebSourceSupplementAmbiguity = {
   donorBookId: string
   donorDisplayName: string
-  reason: 'renamed_or_variant' | 'unbracketed' | 'mixed_with_supplement' | 'name_elsewhere'
-    | 'conflicting_donors' | 'pending_supplement' | 'no_name' | 'superseded_version'
+  reason: SupplementAmbiguityReason
   donorTitles: string[]
   primaryTitles: string[]
   afterTitle: string | null
@@ -459,7 +470,7 @@ export class WebSourceService {
   private readonly previewCache = new Map<string, PreviewEntry>()
   private readonly supplementPreviewCache = new Map<string, SupplementPreviewEntry>()
   private readonly chapterFetches = new Map<string, ChapterFlight>()
-  private readonly repairCache = new Map<string, MissingTextRepair[]>()
+  private readonly repairCache = new Map<string, { repairs: MissingTextRepair[]; otherEditions: number[] }>()
   private readonly prefetcher: ChapterPrefetcher
   private readonly logger: PrefetchLogger
   private readonly fetchWaiters: Array<() => void> = []
@@ -1515,7 +1526,7 @@ export class WebSourceService {
         ? this.readCachedChapter(userId, bookId, row)
         : await this.readChapterContent(userId, bookId, row, window.refresh === true)
       if (!stored) return null
-      const text = this.repairMissingText(userId, donors, row, stored)
+      const { text, differingSources, repairs } = this.repairMissingText(userId, donors, row, stored)
       return {
         index: row.chapter_index,
         title: row.title,
@@ -1523,6 +1534,8 @@ export class WebSourceService {
         sourceTimestamp: stored.fetched_at,
         contentHash: sha256(text),
         text,
+        ...(differingSources.length > 0 ? { differingSources } : {}),
+        ...(repairs.length > 0 ? { repairs } : {}),
       }
     }))).filter((chapter) => chapter !== null)
     if (!cachedOnly && window.refresh === true && chapters.length > 0) {
@@ -1533,31 +1546,36 @@ export class WebSourceService {
     return { chapters }
   }
 
-  /** Served chapter hashes for revalidating offline copies; cached chapters only, never fetches. */
+  /**
+   * Served chapter hashes for revalidating offline copies; cached chapters only, never fetches.
+   * Repairs ride along so a device copy whose text is unchanged still learns where they are.
+   */
   async readChapterHashes(
     userId: string,
     bookId: string,
     window: { center: number; before: number; after: number },
-  ): Promise<{ chapters: Array<{ index: number; sourceUrl: string; contentHash: string }> }> {
+  ): Promise<{ chapters: Array<{ index: number; sourceUrl: string; contentHash: string; differingSources?: DifferingSource[]; repairs?: RepairRange[] }> }> {
     const { chapters } = await this.readChapterWindow(userId, bookId, { ...window, cachedOnly: true })
-    return { chapters: chapters.map(({ index, sourceUrl, contentHash }) => ({ index, sourceUrl, contentHash })) }
+    return {
+      chapters: chapters.map(({ title: _title, sourceTimestamp: _timestamp, text: _text, ...served }) => served),
+    }
   }
 
   /** The other web sources of the book's work, with manifests for locating a chapter in each. */
-  private repairDonors(userId: string, bookId: string): { reading: Chapter[]; others: Array<{ id: string; chapters: Chapter[] }> } | null {
+  private repairDonors(userId: string, bookId: string): { reading: Chapter[]; others: Array<RepairDonorBook & { chapters: Chapter[] }> } | null {
     const work = readWork(this.db, userId, bookId)
     if (!work) return null
     const ids = this.db.prepare(
-      `SELECT b.id FROM reading_work_members m
+      `SELECT b.id, b.provider_id AS providerId, b.source_url AS sourceUrl FROM reading_work_members m
        JOIN books b ON b.id = m.book_id AND b.user_id = m.user_id
        WHERE m.work_id = ? AND m.user_id = ? AND b.id != ? AND b.source_type = 'web'
        ORDER BY b.created_at, b.id`,
-    ).all(work.id, userId, bookId) as Array<{ id: string }>
+    ).all(work.id, userId, bookId) as RepairDonorBook[]
     if (ids.length === 0) return null
     const cache: ManifestCache = new Map()
     return {
       reading: bookChapters(this.db, userId, bookId, cache),
-      others: ids.map(({ id }) => ({ id, chapters: bookChapters(this.db, userId, id, cache) })),
+      others: ids.map((book) => ({ ...book, chapters: bookChapters(this.db, userId, book.id, cache) })),
     }
   }
 
@@ -1571,11 +1589,12 @@ export class WebSourceService {
     donors: ReturnType<WebSourceService['repairDonors']>,
     row: WebBookChapterRow,
     stored: StoredChapter,
-  ): string {
+  ): { text: string; differingSources: DifferingSource[]; repairs: RepairRange[] } {
     const text = stripMatchingChapterHeading(row.title, stored.text)
-    if (!donors) return text
+    if (!donors) return { text, differingSources: [], repairs: [] }
     const donorRows: StoredChapter[] = []
     const donorTitles: string[] = []
+    const donorBooks: RepairDonorBook[] = []
     for (const other of donors.others) {
       const mapped = mapAnchor(donors.reading, other.chapters, row.chapter_index, row.title)
       if (mapped.kind !== 'mapped') continue
@@ -1586,18 +1605,34 @@ export class WebSourceService {
       if (!donor) continue
       donorRows.push(donor)
       donorTitles.push(target.title)
+      donorBooks.push(other)
     }
-    if (donorRows.length === 0) return text
+    if (donorRows.length === 0) return { text, differingSources: [], repairs: [] }
     const key = [stored.content_hash, ...donorRows.map((donor) => donor.content_hash)].join('|')
-    let repairs = this.repairCache.get(key)
-    if (repairs) {
+    let cached = this.repairCache.get(key)
+    if (cached) {
       this.repairCache.delete(key)
     } else {
-      repairs = findMissingTextRepairs(text, donorRows.map((donor, index) => stripMatchingChapterHeading(donorTitles[index], donor.text)))
+      const donorTexts = donorRows.map((donor, index) => stripMatchingChapterHeading(donorTitles[index], donor.text))
+      const repairs = findMissingTextRepairs(text, donorTexts)
+      // Compared after repair, so text a source merely lost does not read as another edition.
+      const repaired = applyMissingTextRepairs(text, repairs)
+      cached = {
+        repairs,
+        otherEditions: donorTexts.flatMap((donorText, index) => (isOtherEdition(repaired, donorText) ? [index] : [])),
+      }
       if (this.repairCache.size >= REPAIR_CACHE_MAX) this.repairCache.delete(this.repairCache.keys().next().value!)
     }
-    this.repairCache.set(key, repairs)
-    return applyMissingTextRepairs(text, repairs)
+    this.repairCache.set(key, cached)
+    return {
+      text: applyMissingTextRepairs(text, cached.repairs),
+      repairs: repairedRanges(cached.repairs),
+      differingSources: cached.otherEditions.map((index) => ({
+        bookId: donorBooks[index].id,
+        providerId: donorBooks[index].providerId,
+        sourceUrl: donorBooks[index].sourceUrl,
+      })),
+    }
   }
 
   private async readChapterContent(

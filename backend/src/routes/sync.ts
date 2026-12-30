@@ -40,6 +40,8 @@ interface SettingsRow {
   justify_text?: number
   tap_scroll_percent?: number
   tap_scroll_mode?: string
+  repair_mark?: string
+  repair_mark_color?: string
 }
 
 const DEFAULT_SETTINGS = {
@@ -65,7 +67,12 @@ const DEFAULT_SETTINGS = {
   justifyText: true,
   tapScrollPercent: 90,
   tapScrollMode: 'allDown',
+  repairMark: 'color',
+  repairMarkColor: '#d9480f',
 }
+
+const REPAIR_MARKS = ['none', 'color', 'underline', 'background']
+const HEX_COLOR = /^#[0-9a-f]{6}$/i
 
 export const syncRoutes: FastifyPluginAsync<SyncPluginOptions> = async (app, opts) => {
   const { db } = opts
@@ -141,7 +148,7 @@ export const syncRoutes: FastifyPluginAsync<SyncPluginOptions> = async (app, opt
       toolbar_side, hard_wrap_mode, chinese_conversion, content_filters_json,
       padding_top, padding_bottom, annotation_margin_top, annotation_margin_bottom,
       margin_left, margin_right, paragraph_spacing, paragraph_indent, font_weight, justify_text,
-      tap_scroll_percent, tap_scroll_mode`
+      tap_scroll_percent, tap_scroll_mode, repair_mark, repair_mark_color`
 
     function parseContentFilters(value: string | undefined): string[] {
       if (!value) return DEFAULT_SETTINGS.contentFilters
@@ -178,6 +185,8 @@ export const syncRoutes: FastifyPluginAsync<SyncPluginOptions> = async (app, opt
         justifyText: row.justify_text !== undefined ? Boolean(row.justify_text) : DEFAULT_SETTINGS.justifyText,
         tapScrollPercent: row.tap_scroll_percent ?? DEFAULT_SETTINGS.tapScrollPercent,
         tapScrollMode: row.tap_scroll_mode === 'horizontal' || row.tap_scroll_mode === 'vertical' ? row.tap_scroll_mode : 'allDown',
+        repairMark: row.repair_mark && REPAIR_MARKS.includes(row.repair_mark) ? row.repair_mark : DEFAULT_SETTINGS.repairMark,
+        repairMarkColor: row.repair_mark_color && HEX_COLOR.test(row.repair_mark_color) ? row.repair_mark_color : DEFAULT_SETTINGS.repairMarkColor,
       }
     }
 
@@ -221,6 +230,8 @@ export const syncRoutes: FastifyPluginAsync<SyncPluginOptions> = async (app, opt
       justifyText?: unknown
       tapScrollPercent?: unknown
       tapScrollMode?: unknown
+      repairMark?: unknown
+      repairMarkColor?: unknown
     }
 
     // Settings are global only; the row key is '__global__' (SQLite UNIQUE treats NULLs as distinct).
@@ -290,6 +301,12 @@ export const syncRoutes: FastifyPluginAsync<SyncPluginOptions> = async (app, opt
     ) {
       return reply.code(400).send({ error: 'tapScrollMode must be allDown, horizontal, or vertical' })
     }
+    if (body.repairMark !== undefined && (typeof body.repairMark !== 'string' || !REPAIR_MARKS.includes(body.repairMark))) {
+      return reply.code(400).send({ error: `repairMark must be one of ${REPAIR_MARKS.join(', ')}` })
+    }
+    if (body.repairMarkColor !== undefined && (typeof body.repairMarkColor !== 'string' || !HEX_COLOR.test(body.repairMarkColor))) {
+      return reply.code(400).send({ error: 'repairMarkColor must be a #rrggbb color' })
+    }
     const numericFields = ['paddingTop', 'paddingBottom', 'annotationMarginTop', 'annotationMarginBottom', 'marginLeft', 'marginRight', 'paragraphSpacing', 'paragraphIndent', 'tapScrollPercent'] as const
     for (const field of numericFields) {
       if (body[field] !== undefined) {
@@ -321,6 +338,8 @@ export const syncRoutes: FastifyPluginAsync<SyncPluginOptions> = async (app, opt
     const justifyText = body.justifyText !== undefined ? (body.justifyText ? 1 : 0) : 1
     const tapScrollPercent = body.tapScrollPercent !== undefined ? Number(body.tapScrollPercent) : DEFAULT_SETTINGS.tapScrollPercent
     const tapScrollMode = body.tapScrollMode === 'horizontal' || body.tapScrollMode === 'vertical' ? body.tapScrollMode : 'allDown'
+    const repairMark = typeof body.repairMark === 'string' ? body.repairMark : DEFAULT_SETTINGS.repairMark
+    const repairMarkColor = typeof body.repairMarkColor === 'string' ? body.repairMarkColor : DEFAULT_SETTINGS.repairMarkColor
 
     db.prepare(
       `INSERT INTO reader_settings (
@@ -328,8 +347,8 @@ export const syncRoutes: FastifyPluginAsync<SyncPluginOptions> = async (app, opt
         toolbar_side, hard_wrap_mode, chinese_conversion, content_filters_json,
         padding_top, padding_bottom, annotation_margin_top, annotation_margin_bottom,
         margin_left, margin_right, paragraph_spacing, paragraph_indent, font_weight, justify_text,
-        tap_scroll_percent, tap_scroll_mode
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        tap_scroll_percent, tap_scroll_mode, repair_mark, repair_mark_color
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(user_id, book_id) DO UPDATE SET
          font_size_px = excluded.font_size_px,
          line_height = excluded.line_height,
@@ -352,14 +371,16 @@ export const syncRoutes: FastifyPluginAsync<SyncPluginOptions> = async (app, opt
          font_weight = excluded.font_weight,
          justify_text = excluded.justify_text,
          tap_scroll_percent = excluded.tap_scroll_percent,
-         tap_scroll_mode = excluded.tap_scroll_mode`,
+         tap_scroll_mode = excluded.tap_scroll_mode,
+         repair_mark = excluded.repair_mark,
+         repair_mark_color = excluded.repair_mark_color`,
     ).run(
       userId, '__global__',
       body.fontSizePx, body.lineHeight, body.letterSpacingPx, body.textColor, body.backgroundColor, body.readingMode,
       toolbarSide, hardWrapMode, chineseConversion, contentFiltersJson,
       paddingTop, paddingBottom, annotationMarginTop, annotationMarginBottom,
       marginLeft, marginRight, paragraphSpacing, paragraphIndent, fontWeight, justifyText,
-      tapScrollPercent, tapScrollMode,
+      tapScrollPercent, tapScrollMode, repairMark, repairMarkColor,
     )
 
     return reply.code(200).send({ ok: true })

@@ -27,6 +27,8 @@ const HEADERS = {
   'user-agent': 'raph-reader-network-import/0.1',
   accept: 'text/html, text/plain, application/xhtml+xml;q=0.9, application/octet-stream;q=0.8, application/x-rar-compressed;q=0.8, */*;q=0.5',
 }
+// Same as SafeFetchService's httpsAgent: a resumed TLS session draws a Cloudflare challenge on some hosts.
+const AGENT = new https.Agent({ keepAlive: true, maxCachedSessions: 0 })
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 const t0 = Date.now()
 const stamp = () => ((Date.now() - t0) / 1000).toFixed(1).padStart(6)
@@ -34,7 +36,7 @@ const stamp = () => ((Date.now() - t0) / 1000).toFixed(1).padStart(6)
 function fetchOnce(url) {
   return new Promise((resolve, reject) => {
     const started = Date.now()
-    const req = https.request(url, { method: 'GET', timeout: 8000, headers: HEADERS }, (res) => {
+    const req = https.request(url, { method: 'GET', timeout: 8000, headers: HEADERS, agent: AGENT }, (res) => {
       let size = 0
       let head = ''
       res.on('data', (c) => { size += c.length; if (head.length < 400) head += c.toString('utf8') })

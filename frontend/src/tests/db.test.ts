@@ -3,7 +3,7 @@ import Dexie from 'dexie'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { db, RaphReaderDb } from '../db.js'
 import {
-  GLOBAL_SETTINGS_KEY, localBookToBook, readBookContentChunks, saveBookForOffline, settingsToLocal, syncOfflineWorkIds, toLocalBook,
+  GLOBAL_SETTINGS_KEY, localBookToBook, readBookContentChunks, saveBookForOffline, settingsToLocal, syncOfflineBooks, toLocalBook,
 } from '../offline.js'
 import { DEFAULT_SETTINGS } from '../utils/readerUtils.js'
 
@@ -129,9 +129,37 @@ describe('RaphReaderDb migrations', () => {
     const base = { id: 'web-a', title: '同名書', charCount: 0, fileSize: 0, createdAt: '2026-08-01T00:00:00Z', sourceType: 'web' as const }
     await db.books.put(toLocalBook(base, '2026-11-01T00:00:00Z', true))
     await db.books.put(toLocalBook({ ...base, id: 'web-b', workId: 'old' }, '2026-11-01T00:00:00Z', true))
-    await syncOfflineWorkIds([{ ...base, workId: 'w1' }, { ...base, id: 'web-b' }])
+    await syncOfflineBooks([{ ...base, workId: 'w1' }, { ...base, id: 'web-b' }])
     expect((await db.books.get('web-a'))?.workId).toBe('w1')
     expect((await db.books.get('web-b'))?.workId).toBeUndefined()
+  })
+})
+
+describe('offline copies after a server-side manifest change', () => {
+  afterEach(async () => {
+    db.close()
+    await Dexie.delete('raph-reader')
+  })
+
+  it('adopts the server manifest and moves device chapters to their new indices, keeping the copy offline', async () => {
+    await db.open()
+    const chapter = (index: number, url: string) => ({ index, title: `章 ${url}`, sourceUrl: `https://x.test/${url}` })
+    const base = { id: 'web-a', title: '線上書', charCount: 0, fileSize: 0, createdAt: '2026-08-01T00:00:00Z', sourceType: 'web' as const }
+    await db.books.put(toLocalBook({ ...base, manifestVersion: 4, chapters: [chapter(0, 'a'), chapter(1, 'gone'), chapter(2, 'b')] },
+      '2026-11-30T00:00:00Z', true))
+    await db.webChapterCache.bulkPut([0, 1, 2].map(index => ({
+      bookId: 'web-a', chapterIndex: index, title: `舊 ${index}`, sourceUrl: `https://x.test/${['a', 'gone', 'b'][index]}`,
+      text: `正文 ${index}`, cachedAt: '2026-11-30T00:00:00Z',
+    })))
+
+    await syncOfflineBooks([{ ...base, manifestVersion: 5, paragraphCount: 2, chapters: [chapter(0, 'a'), chapter(1, 'b')] }])
+
+    const local = await db.books.get('web-a')
+    expect(local).toMatchObject({ manifestVersion: 5, isAvailableOffline: true, downloadedAt: '2026-11-30T00:00:00Z' })
+    expect(local?.chapters?.map(item => item.sourceUrl)).toEqual(['https://x.test/a', 'https://x.test/b'])
+    const rows = (await db.webChapterCache.where('bookId').equals('web-a').toArray())
+      .sort((x, y) => x.chapterIndex - y.chapterIndex).map(row => [row.chapterIndex, row.text])
+    expect(rows).toEqual([[0, '正文 0'], [1, '正文 2']])
   })
 })
 

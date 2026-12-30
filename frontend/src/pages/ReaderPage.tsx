@@ -5,11 +5,11 @@ import { useRef, useEffect, useLayoutEffect, useState, useCallback, useMemo } fr
 import { db } from '../db.js'
 import {
   streamBookContent,
-  getProgress, getSettings, saveSettings, listBooks,
+  getProgress, getSettings, saveSettings, listBooks, setBookFinished,
   fetchWebSourceChapters, fetchWebSourceChapterHashes, startWebSourcePrefetch,
   getSharedProgress,
   loginToReader,
-  type Book, type Chapter, type Progress, type ReaderSettings,
+  type Book, type Chapter, type DifferingSource, type Progress, type ReaderSettings, type RepairRange,
   type SharedProgressState, type SharedWork,
 } from '../api.js'
 import { AuthExpiredError, SharedProgressStaleError } from '../errors.js'
@@ -35,14 +35,17 @@ import {
   decideProgressMerge,
   stripMatchingChapterHeading,
   DEFAULT_SETTINGS,
+  webChapterParagraphs,
 } from '../utils/readerUtils.js'
+import { repairMarkCss, repairMarksByParagraph, routeServedRepairs } from '../repairMarks.js'
+import { MarkedParagraph } from '../components/reader/MarkedParagraph.js'
 import {
   createSharedSession, sharedToProgress, syncedPositionOf, syncProgressBestEffort, syncSharedProgress, waitForSharedSaves, writeLocalProgress,
   type SharedSession, type UploadFailure,
 } from '../progressSync.js'
 import { preflightAndSetPreferred } from '../sourcePreference.js'
 import { useScreenWakeLock } from '../wakeLock.js'
-import { formatSourceLabels } from '../utils/sourceLabels.js'
+import { formatSourceLabels, formatSourceName } from '../utils/sourceLabels.js'
 import {
   getOfflineBook,
   readBookContentChunks,
@@ -50,9 +53,10 @@ import {
   invalidateOfflineCopy,
   saveBookForOffline,
   settingsToLocal,
+  syncOfflineBooks,
   GLOBAL_SETTINGS_KEY,
 } from '../offline.js'
-import { CACHED_DOWNLOAD_WINDOW, compatibleCachedWebChapters, revalidateWebChapters, toLocalWebChapters } from '../webDownloadManager.js'
+import { CACHED_DOWNLOAD_WINDOW, readDeviceWebChapters, revalidateWebChapters, toLocalWebChapters } from '../webDownloadManager.js'
 import { stripAdBoilerplate } from '../../../shared/src/adBoilerplate.js'
 import { ChapterPanel } from '../components/reader/ChapterPanel.js'
 import { ProgressConflictDialog } from '../components/reader/ProgressConflictDialog.js'
@@ -123,10 +127,9 @@ function buildWebBookDocument(
     paragraphs.push(title)
 
     const cachedText = chapterTexts[chapterIndex]
-    const body = cachedText === undefined
-      ? WEB_CHAPTER_PLACEHOLDER
-      : stripMatchingChapterHeading(chapter.title, stripAdBoilerplate(cachedText))
-    paragraphs.push(...splitParagraphs(transform(body), mergeHardWrap))
+    paragraphs.push(...(cachedText === undefined
+      ? splitParagraphs(transform(WEB_CHAPTER_PLACEHOLDER), mergeHardWrap)
+      : webChapterParagraphs(chapter.title, cachedText, transform, mergeHardWrap)))
   }
 
   return { paragraphs, chapters }
@@ -180,6 +183,18 @@ function topCharacterOffset(scroller: HTMLElement | null, paragraphIndex: number
   return low
 }
 
+const FINISH_PROMPT_DISMISSED_PREFIX = 'raph-reader:finish-prompt-dismissed:'
+
+function isFinishPromptDismissed(bookId: string | undefined): boolean {
+  if (!bookId) return true
+  try { return localStorage.getItem(FINISH_PROMPT_DISMISSED_PREFIX + bookId) === '1' } catch { return false }
+}
+
+function dismissFinishPrompt(bookId: string | undefined): void {
+  if (!bookId) return
+  try { localStorage.setItem(FINISH_PROMPT_DISMISSED_PREFIX + bookId, '1') } catch { /* private mode: dismissal lasts this visit */ }
+}
+
 export function ReaderPage() {
   const { bookId } = useParams<{ bookId: string }>()
   const navigate = useNavigate()
@@ -206,6 +221,14 @@ export function ReaderPage() {
   // hidden so the restore's scroll corrections never show as a jump.
   const [revealedBookId, setRevealedBookId] = useState<string | null>(null)
   const [webChapterTexts, setWebChapterTexts] = useState<WebChapterTexts>({})
+  /** Per chapter: other sources of the work whose copy is another edition. */
+  const [webChapterDiffering, setWebChapterDiffering] = useState<Record<number, DifferingSource[]>>({})
+  /** Per chapter: the text the server now serves, when it differs from the one shown. */
+  const [serverNewerTexts, setServerNewerTexts] = useState<WebChapterTexts>({})
+  /** Per chapter: runs of the shown text filled in from other sources of the work. */
+  const [webChapterRepairs, setWebChapterRepairs] = useState<Record<number, RepairRange[]>>({})
+  /** Per chapter: the filled-in runs of the server's newer text, applied with it. */
+  const serverNewerRepairsRef = useRef<Record<number, RepairRange[]>>({})
   // Chapters of the document built from the current text and settings; null until it is built.
   const [documentChapters, setDocumentChapters] = useState<Chapter[] | null>(null)
   const [pendingWebChapterJump, setPendingWebChapterJump] = useState<number | null>(null)
@@ -236,6 +259,12 @@ export function ReaderPage() {
   const [uploadFailure, setUploadFailure] = useState<UploadFailure | null>(null)
   const [syncedPosition, setSyncedPosition] = useState<ProgressPosition | null>(null)
   const [localOnly, setLocalOnly] = useState(false)
+  // 已讀完 offer at the end of the last chapter; see showFinishPrompt.
+  const [finishPromptDismissed, setFinishPromptDismissed] = useState<string | null>(null)
+  const [finishPromptError, setFinishPromptError] = useState(false)
+  // Book id while the scroller sits at its bottom; read apart from progress tracking.
+  const [atEndBookId, setAtEndBookId] = useState<string | null>(null)
+  const contentSizerRef = useRef<HTMLDivElement | null>(null)
   const bookIdRef = useRef(bookId)
   bookIdRef.current = bookId
   const persistProgress = useCallback((targetBookId: string, progress: ProgressPosition, keepalive = false) => {
@@ -301,6 +330,10 @@ export function ReaderPage() {
     () => new Set(chapters.map(chapter => chapter.index)),
     [chapters],
   )
+  const chapterPositionByParagraph = useMemo(
+    () => new Map(chapters.map((chapter, position) => [chapter.index, position])),
+    [chapters],
+  )
   const currentChapterIndex = getCurrentChapterIndex(chapters, currentParagraphIndex)
   const currentChapterIndexRef = useRef(0)
   currentChapterIndexRef.current = currentChapterIndex
@@ -314,6 +347,25 @@ export function ReaderPage() {
   const mergeHardWrap = shouldMergeHardWrap(settings, isMobileViewport)
   const convertChinese = useMemo(() => getChineseConverter(settings.chineseConversion), [settings.chineseConversion])
   const contentFilters = settings.contentFilters
+  // Per paragraph index: the filled-in runs to mark. Read from the built paragraphs and
+  // never fed back into them, so marking cannot move text, rows or progress anchors.
+  const paragraphRepairMarks = useMemo(() => {
+    const marks = new Map<number, RepairRange[]>()
+    if (book?.sourceType !== 'web' || settings.repairMark === 'none' || !documentChapters) return marks
+    const transform = (text: string) => convertChinese(applyContentFilters(text, contentFilters))
+    for (const [position, chapter] of (book.chapters ?? []).entries()) {
+      const chapterIndex = Number.isFinite(chapter.index) ? chapter.index : position
+      const repairs = webChapterRepairs[chapterIndex]
+      const text = webChapterTexts[chapterIndex]
+      const heading = documentChapters[position]
+      if (!repairs?.length || text === undefined || !heading) continue
+      const start = heading.index + 1
+      const end = documentChapters[position + 1]?.index ?? paragraphs.length
+      const perParagraph = repairMarksByParagraph(chapter.title, text, repairs, transform, mergeHardWrap, paragraphs.slice(start, end))
+      perParagraph.forEach((runs, offset) => { if (runs.length > 0) marks.set(start + offset, runs) })
+    }
+    return marks
+  }, [book, contentFilters, convertChinese, documentChapters, mergeHardWrap, paragraphs, settings.repairMark, webChapterRepairs, webChapterTexts])
 
   // Reading column text width: the scroller minus the desktop toolbar inset,
   // capped by the centered column (42rem / md:46rem), minus the 左/右邊距 setting.
@@ -367,14 +419,22 @@ export function ReaderPage() {
     const response = await fetchWebSourceChapters(targetBookId, { center, before, after })
     const cachedAt = new Date().toISOString()
     const nextTexts: WebChapterTexts = {}
+    const nextDiffering: Record<number, DifferingSource[]> = {}
+    const nextRepairs: Record<number, RepairRange[]> = {}
     for (const chapter of response.chapters) {
       nextTexts[chapter.index] = chapter.text
+      nextDiffering[chapter.index] = chapter.differingSources ?? []
+      nextRepairs[chapter.index] = chapter.repairs ?? []
     }
     if (response.chapters.length > 0) {
       await db.webChapterCache.bulkPut(toLocalWebChapters(targetBookId, response.chapters, cachedAt)).catch(() => undefined)
     }
     if (activeBookIdRef.current === targetBookId) {
       setWebChapterTexts((prev) => ({ ...prev, ...nextTexts }))
+      setWebChapterDiffering((prev) => ({ ...prev, ...nextDiffering }))
+      setWebChapterRepairs((prev) => ({ ...prev, ...nextRepairs }))
+      // The fetched text is the newest; no runs wait for a newer one any more.
+      for (const chapter of response.chapters) delete serverNewerRepairsRef.current[chapter.index]
     }
     return nextTexts
   }, [])
@@ -571,6 +631,9 @@ export function ReaderPage() {
         initialScrollDone.current = false
         latestPositionRef.current = null
         pendingSaveRef.current = null
+        // A book switch reuses the scroller; a book that opens without a restore
+        // (no progress, or an unmapped shared position) must start at its top.
+        if (parentRef.current) parentRef.current.scrollTop = 0
         setCurrentParagraphIndex(0)
         setChapterProgress(0)
         fallbackProgressBlocked.current = false
@@ -583,6 +646,10 @@ export function ReaderPage() {
         setContentReady(false)
         setWebAutoFetchReady(false)
         setWebChapterTexts({})
+        setWebChapterDiffering({})
+        setServerNewerTexts({})
+        setWebChapterRepairs({})
+        serverNewerRepairsRef.current = {}
         setDocumentChapters(null)
         setPendingWebChapterJump(null)
         webRequestedCenters.current = new Set()
@@ -670,9 +737,15 @@ export function ReaderPage() {
             : undefined
 
         if (webBook) {
-          const cachedChapters = await db.webChapterCache.where('bookId').equals(bookId!).toArray().catch(() => [])
+          const localWebBook = localBookResult.status === 'fulfilled' ? localBookResult.value : null
+          if (booksResult.status === 'fulfilled' && localWebBook && localWebBook.manifestVersion !== webBook.manifestVersion) {
+            // The server changed this book's manifest since the device stored it; an offline
+            // open must not read the device chapters against the old list.
+            try { await syncOfflineBooks([webBook]) } catch { /* the next library load retries */ }
+            if (cancelled) return
+          }
+          const compatibleCachedChapters = await readDeviceWebChapters(bookId!, webBook.chapters ?? []).catch(() => [])
           if (cancelled) return
-          const compatibleCachedChapters = compatibleCachedWebChapters(cachedChapters, webBook.chapters ?? [])
           const cachedTexts = Object.fromEntries(
             compatibleCachedChapters.map((chapter) => [chapter.chapterIndex, chapter.text]),
           )
@@ -699,6 +772,12 @@ export function ReaderPage() {
             }
           }
           setWebChapterTexts(cachedTexts)
+          setWebChapterDiffering(Object.fromEntries(
+            compatibleCachedChapters.map((chapter) => [chapter.chapterIndex, chapter.differingSources ?? []]),
+          ))
+          setWebChapterRepairs(Object.fromEntries(
+            compatibleCachedChapters.map((chapter) => [chapter.chapterIndex, chapter.repairs ?? []]),
+          ))
           setRawText(synthesizeWebBookText(webBook, cachedTexts))
           setLoading(false)
           if (
@@ -1018,7 +1097,21 @@ export function ReaderPage() {
           center, before: 0, after: CACHED_DOWNLOAD_WINDOW - 1, cachedOnly: true,
         }),
       },
-    ).catch(() => undefined)
+    ).then(({ updated, differing, repairs }) => {
+      if (activeBookIdRef.current !== bookId) return
+      setWebChapterDiffering((prev) => ({ ...prev, ...differing }))
+      const { shown, withNewer } = routeServedRepairs(
+        repairs,
+        new Set(updated.map((row) => row.chapterIndex)),
+        new Set(Object.keys(serverNewerRepairsRef.current).map(Number)),
+      )
+      setWebChapterRepairs((prev) => ({ ...prev, ...shown }))
+      Object.assign(serverNewerRepairsRef.current, withNewer)
+      // The device copy already holds the new text; the open page swaps only when asked.
+      if (updated.length > 0) {
+        setServerNewerTexts((prev) => ({ ...prev, ...Object.fromEntries(updated.map((row) => [row.chapterIndex, row.text])) }))
+      }
+    }).catch(() => undefined)
   }, [bookId, book, contentReady, currentChapterIndex, webAutoFetchReady])
 
   useEffect(() => {
@@ -1172,6 +1265,27 @@ export function ReaderPage() {
     }
     return best
   }, [])
+
+  // Whether the scroller sits at its bottom. Content growing under a still
+  // scroller (a web chapter replacing its placeholder, TXT streaming, row
+  // re-measures) fires no scroll event, so the content size is watched too.
+  useEffect(() => {
+    const scroller = parentRef.current
+    if (!scroller || !bookId) return
+    const update = () => {
+      const scrollable = scroller.scrollHeight > scroller.clientHeight
+      const atEnd = scrollable && scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 48
+      setAtEndBookId(atEnd ? bookId : null)
+    }
+    scroller.addEventListener('scroll', update, { passive: true })
+    const sizer = contentSizerRef.current
+    const observer = sizer && typeof ResizeObserver !== 'undefined' ? new ResizeObserver(update) : null
+    if (observer && sizer) observer.observe(sizer)
+    return () => {
+      scroller.removeEventListener('scroll', update)
+      observer?.disconnect()
+    }
+  }, [bookId, loading])
 
   const commitCurrentParagraph = useCallback((paragraphIndex: number) => {
     const nextChapterIndex = getCurrentChapterIndex(chapters, paragraphIndex)
@@ -1520,6 +1634,30 @@ export function ReaderPage() {
   }
 
   const revealed = revealedBookId === bookId
+  // 已讀完 offer: reaching the end of the last chapter of a book not yet marked.
+  // 不再提示 is per book and per device, so a serial caught up to its latest chapter stops asking.
+  // The end is the scroller's bottom with the book's last text loaded: a whole TXT
+  // stream, or a web book's last chapter (an unloaded one is only a placeholder).
+  const lastTextLoaded = book?.sourceType === 'web'
+    ? chapters.length > 0 && webChapterTexts[chapters.length - 1] !== undefined
+    : streamingDone
+  // The server always sends finished (null when unmarked); an offline Dexie copy
+  // has none, so its book may already be finished and is not asked about.
+  const showFinishPrompt = revealed && !!book && book.id === bookId && book.finished === null
+    && atEndBookId === bookId && lastTextLoaded
+    && finishPromptDismissed !== bookId && !isFinishPromptDismissed(bookId)
+  async function markBookFinished() {
+    if (!book) return
+    setFinishPromptError(false)
+    try {
+      await setBookFinished(book.id, true)
+      setBook(current => current && current.id === book.id
+        ? { ...current, finished: { at: new Date().toISOString(), chapterCount: chapters.length, lastChapterKey: null } }
+        : current)
+    } catch {
+      setFinishPromptError(true)
+    }
+  }
   const toolbarOnLeft = settings.toolbarSide === 'left'
   const readerOverflowClass = showToolbar ? 'overflow-hidden md:overflow-y-auto' : 'overflow-y-auto'
   // The scroller only clears the toolbar; the 左/右邊距 settings apply inside the
@@ -1534,6 +1672,8 @@ export function ReaderPage() {
       onTouchStart={handleTouchStart}
       onTouchEnd={handleTouchEnd}
     >
+      {/* Paints the filled-in runs that MarkedParagraph registers; empty when marking is off. */}
+      <style>{repairMarkCss(settings)}</style>
       <div
         className="flex items-center justify-between px-4 py-2 border-b"
         style={{ backgroundColor: settings.backgroundColor, color: settings.textColor }}
@@ -1621,6 +1761,7 @@ export function ReaderPage() {
         {/* Centered reading column: caps line length on wide screens while the
             scroll element stays parentRef so virtualizer measurement is unchanged. */}
         <div
+          ref={contentSizerRef}
           className="mx-auto w-full max-w-[42rem] md:max-w-[46rem]"
           // visibility (not display) keeps rows laid out so the restore can measure them.
           style={{ height: `${virtualizer.getTotalSize()}px`, position: 'relative', visibility: revealed ? 'visible' : 'hidden' }}
@@ -1628,6 +1769,7 @@ export function ReaderPage() {
           {virtualizer.getVirtualItems().map(item => {
             const text = paragraphs[item.index]
             const isChapter = chapterParagraphIndices.has(item.index)
+            const webPosition = isChapter && book?.sourceType === 'web' ? chapterPositionByParagraph.get(item.index) : undefined
             return (
               <div
                 key={item.key}
@@ -1648,13 +1790,30 @@ export function ReaderPage() {
                   boxSizing: 'border-box',
                 }}
               >
-                <p style={{
-                  marginBottom: `${settings.paragraphSpacing}px`,
-                  textIndent: isChapter ? 0 : `${settings.paragraphIndent}em`,
-                  textAlign: settings.justifyText ? 'justify' : 'start',
-                }}>
+                <MarkedParagraph
+                  marks={isChapter ? undefined : paragraphRepairMarks.get(item.index)}
+                  style={{
+                    marginBottom: `${settings.paragraphSpacing}px`,
+                    textIndent: isChapter ? 0 : `${settings.paragraphIndent}em`,
+                    textAlign: settings.justifyText ? 'justify' : 'start',
+                  }}
+                >
                   {isChapter ? formatParagraphForDisplay(text) : text}
-                </p>
+                </MarkedParagraph>
+                {webPosition !== undefined && (
+                  <WebChapterNotices
+                    differing={webChapterDiffering[webPosition]}
+                    hasNewerText={serverNewerTexts[webPosition] !== undefined && serverNewerTexts[webPosition] !== webChapterTexts[webPosition]}
+                    onLoadNewer={() => {
+                      const newer = serverNewerTexts[webPosition]
+                      if (newer === undefined) return
+                      setWebChapterTexts((prev) => ({ ...prev, [webPosition]: newer }))
+                      setWebChapterRepairs((prev) => ({ ...prev, [webPosition]: serverNewerRepairsRef.current[webPosition] ?? [] }))
+                      delete serverNewerRepairsRef.current[webPosition]
+                      setServerNewerTexts(({ [webPosition]: _applied, ...rest }) => rest)
+                    }}
+                  />
+                )}
               </div>
             )
           })}
@@ -1709,6 +1868,18 @@ export function ReaderPage() {
           style={{ backgroundColor: settings.backgroundColor, color: settings.textColor, borderColor: settings.textColor }}>
           <p>此 TXT 偵測到的章節數與伺服器不同（可能受內容過濾或繁簡轉換影響），這次閱讀進度只記在此裝置，不同步到雲端或其他書源。</p>
           <button type="button" className="pointer-events-auto mt-1 min-h-9 text-xs underline" onClick={() => setTxtSharedCheck(null)}>知道了</button>
+        </div>
+      )}
+
+      {showFinishPrompt && (
+        <div role="status" data-testid="finish-prompt"
+          className="absolute bottom-6 left-1/2 z-[55] flex w-[calc(100%-2rem)] max-w-md -translate-x-1/2 flex-wrap items-center gap-2 rounded border px-3 py-2 text-sm shadow"
+          style={{ backgroundColor: settings.backgroundColor, color: settings.textColor, borderColor: settings.textColor }}>
+          <p className="min-w-0 flex-1">{finishPromptError ? '標記失敗，請稍後再試。' : '已讀到最後一章，標為已讀完？'}</p>
+          <button type="button" className="min-h-11 rounded border px-3 py-1 sm:min-h-9" style={{ borderColor: settings.textColor }}
+            onClick={() => { void markBookFinished() }}>標為已讀完</button>
+          <button type="button" className="min-h-11 px-2 py-1 text-xs underline sm:min-h-9"
+            onClick={() => { dismissFinishPrompt(bookId); setFinishPromptDismissed(bookId ?? null) }}>不再提示</button>
         </div>
       )}
 
@@ -1803,6 +1974,34 @@ function SourceSwitchPanel({ work, currentBookId, busy, error, settings, onRead,
           </li>
         ))}
       </ul>
+    </div>
+  )
+}
+
+/**
+ * Under a web chapter's heading, in the reader's own colors: other sources that have a
+ * different edition of the chapter, and a newer server copy of the text shown.
+ */
+function WebChapterNotices({ differing, hasNewerText, onLoadNewer }: {
+  differing: DifferingSource[] | undefined
+  hasNewerText: boolean
+  onLoadNewer: () => void
+}) {
+  const names = [...new Set((differing ?? []).map(source => formatSourceName(source.sourceUrl, source.providerId)))]
+  if (names.length === 0 && !hasNewerText) return null
+  return (
+    <div style={{ fontSize: '0.75em', lineHeight: 1.5, opacity: 0.6 }}>
+      {names.length > 0 && <p>此章在{names.join('、')}是另一個版本，內容不同。</p>}
+      {hasNewerText && (
+        <p>
+          <span>伺服器上的此章已更新。</span>
+          <button
+            type="button"
+            className="ml-2 min-h-9 rounded border border-current px-2 underline-offset-2"
+            onClick={(event) => { event.stopPropagation(); onLoadNewer() }}
+          >載入新版</button>
+        </p>
+      )}
     </div>
   )
 }

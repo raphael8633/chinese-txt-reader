@@ -5,6 +5,7 @@ import type { Chapter, ReaderSettings } from '../api.js'
 import {
   chapterPattern, detectChapters, dialoguePattern, formatChapterTitle, mergeHardWrappedParagraphs,
 } from '../../../shared/src/textParsing.js'
+import { stripAdBoilerplate } from '../../../shared/src/adBoilerplate.js'
 
 // ── Constants ────────────────────────────────────────────────────────────────
 
@@ -30,6 +31,7 @@ export const DEFAULT_SETTINGS: ReaderSettings = {
   marginLeft: 16, marginRight: 16,
   paragraphSpacing: 7, paragraphIndent: 1,
   fontWeight: 400, justifyText: true,
+  repairMark: 'color', repairMarkColor: '#d9480f',
 }
 
 // ── Paragraph / chapter parsing ──────────────────────────────────────────────
@@ -127,6 +129,16 @@ function parseChineseChapterOrdinal(token: string): number | null {
     digit = 0
   }
   return total + section + digit
+}
+
+/** A web chapter's body paragraphs as the reader shows them: ad lines and a repeated heading dropped, then transformed and split. */
+export function webChapterParagraphs(
+  title: string,
+  text: string,
+  transform: (text: string) => string,
+  mergeHardWrap: HardWrapHandling,
+): string[] {
+  return splitParagraphs(transform(stripMatchingChapterHeading(title, stripAdBoilerplate(text))), mergeHardWrap)
 }
 
 export function formatParagraphForDisplay(text: string): string {
@@ -407,6 +419,8 @@ export function normalizeSettings(settings: ReaderSettings): ReaderSettings {
     paragraphIndent: settings.paragraphIndent ?? DEFAULT_SETTINGS.paragraphIndent,
     fontWeight: settings.fontWeight ?? DEFAULT_SETTINGS.fontWeight,
     justifyText: settings.justifyText ?? DEFAULT_SETTINGS.justifyText,
+    repairMark: settings.repairMark ?? DEFAULT_SETTINGS.repairMark,
+    repairMarkColor: settings.repairMarkColor ?? DEFAULT_SETTINGS.repairMarkColor,
   }
 }
 

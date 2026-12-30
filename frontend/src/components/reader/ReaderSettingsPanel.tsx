@@ -21,6 +21,20 @@ const THEME_PRESETS = [
   { text: '#2d5016', bg: '#e8f5e9', label: '護眼' },
 ] as const
 
+const REPAIR_MARK_OPTIONS = [
+  { value: 'none', label: '不標示' },
+  { value: 'color', label: '變色' },
+  { value: 'underline', label: '底線' },
+  { value: 'background', label: '底色' },
+] as const
+
+/** Mark colors legible on every theme preset; the marks are user-chosen reading-surface colors. */
+const REPAIR_MARK_COLORS = [
+  { value: '#d9480f', label: '橘' },
+  { value: '#1c7ed6', label: '藍' },
+  { value: '#2f9e44', label: '綠' },
+] as const
+
 const CONVERSION_OPTIONS = [
   { value: 'none', label: '不轉換' },
   { value: 'traditional', label: '轉繁體' },
@@ -256,34 +270,66 @@ export function ReaderSettingsPanel({ settings, onClose, onUpdate }: ReaderSetti
         )}
 
         {section === 'theme' && (
-          <div className="flex items-center gap-3 border-b px-4 py-4">
-            {THEME_PRESETS.map(preset => {
-              const isActive = settings.textColor === preset.text && settings.backgroundColor === preset.bg
-              return (
-                <button
-                  key={preset.label}
-                  type="button"
-                  className="flex flex-col items-center gap-1.5"
-                  onClick={() => onUpdate({ textColor: preset.text, backgroundColor: preset.bg })}
-                  aria-label={`套用主題 ${preset.label}`}
-                  aria-pressed={isActive}
-                >
-                  <div
-                    className={`flex h-10 w-16 items-center justify-center rounded-lg text-xs font-medium transition-all ${isActive ? 'ring-2 ring-offset-1' : 'opacity-70 hover:opacity-90'}`}
-                    style={{
-                      backgroundColor: preset.bg,
-                      color: preset.text,
-                      border: `1px solid ${preset.text}40`,
-                      '--tw-ring-color': preset.text,
-                    } as CSSProperties & Record<'--tw-ring-color', string>}
+          <>
+            <div className="flex items-center gap-3 border-b px-4 py-4">
+              {THEME_PRESETS.map(preset => {
+                const isActive = settings.textColor === preset.text && settings.backgroundColor === preset.bg
+                return (
+                  <button
+                    key={preset.label}
+                    type="button"
+                    className="flex flex-col items-center gap-1.5"
+                    onClick={() => onUpdate({ textColor: preset.text, backgroundColor: preset.bg })}
+                    aria-label={`套用主題 ${preset.label}`}
+                    aria-pressed={isActive}
                   >
-                    {isActive ? '✓' : '文'}
-                  </div>
-                  <span className="text-xs opacity-60">{preset.label}</span>
-                </button>
-              )
-            })}
-          </div>
+                    <div
+                      className={`flex h-10 w-16 items-center justify-center rounded-lg text-xs font-medium transition-all ${isActive ? 'ring-2 ring-offset-1' : 'opacity-70 hover:opacity-90'}`}
+                      style={{
+                        backgroundColor: preset.bg,
+                        color: preset.text,
+                        border: `1px solid ${preset.text}40`,
+                        '--tw-ring-color': preset.text,
+                      } as CSSProperties & Record<'--tw-ring-color', string>}
+                    >
+                      {isActive ? '✓' : '文'}
+                    </div>
+                    <span className="text-xs opacity-60">{preset.label}</span>
+                  </button>
+                )
+              })}
+            </div>
+            <PillGroup
+              label="補字標示"
+              value={settings.repairMark}
+              options={REPAIR_MARK_OPTIONS}
+              settings={settings}
+              onChange={value => onUpdate({ repairMark: value })}
+            />
+            {settings.repairMark !== 'none' && (
+              <div className="flex items-center gap-2 border-b px-4 py-2.5">
+                <span className="flex-1 text-sm">標示顏色</span>
+                <div className="flex gap-2">
+                  {REPAIR_MARK_COLORS.map(color => {
+                    const isActive = settings.repairMarkColor.toLowerCase() === color.value
+                    return (
+                      <button
+                        key={color.value}
+                        type="button"
+                        aria-label={`標示顏色 ${color.label}`}
+                        aria-pressed={isActive}
+                        className={`flex h-9 min-w-9 items-center justify-center rounded-md border px-2 text-sm font-semibold transition-all ${isActive ? 'opacity-100' : 'opacity-50'}`}
+                        style={{ borderColor: isActive ? color.value : `${settings.textColor}40`, color: color.value }}
+                        onClick={() => onUpdate({ repairMarkColor: color.value })}
+                      >
+                        {color.label}
+                      </button>
+                    )
+                  })}
+                </div>
+              </div>
+            )}
+          </>
         )}
 
         {section === 'control' && (

@@ -436,6 +436,38 @@ describe('Sync API', () => {
       expect(body.contentFilters).toEqual(['請收藏本站', '[廣告]'])
     })
 
+    it('keeps how filled-in text is marked, defaulting to an orange text color', async () => {
+      const base = {
+        bookId: null, fontSizePx: 18, lineHeight: 1.8, letterSpacingPx: 0,
+        textColor: '#333333', backgroundColor: '#f5f0e8', readingMode: 'scroll',
+      }
+      const fresh = (await app.inject({ method: 'GET', url: '/api/settings' })).json()
+      expect(fresh.repairMark).toBe('color')
+      expect(fresh.repairMarkColor).toBe('#d9480f')
+
+      const saved = await app.inject({
+        method: 'POST', url: '/api/settings', headers: { 'content-type': 'application/json' },
+        payload: { ...base, repairMark: 'underline', repairMarkColor: '#1c7ed6' },
+      })
+      expect(saved.statusCode).toBe(200)
+      const body = (await app.inject({ method: 'GET', url: '/api/settings' })).json()
+      expect(body.repairMark).toBe('underline')
+      expect(body.repairMarkColor).toBe('#1c7ed6')
+
+      // A client that predates the setting keeps the defaults rather than failing.
+      await app.inject({ method: 'POST', url: '/api/settings', headers: { 'content-type': 'application/json' }, payload: base })
+      const older = (await app.inject({ method: 'GET', url: '/api/settings' })).json()
+      expect([older.repairMark, older.repairMarkColor]).toEqual(['color', '#d9480f'])
+
+      for (const bad of [{ repairMark: 'blink' }, { repairMarkColor: 'red' }, { repairMarkColor: '#12345' }]) {
+        const res = await app.inject({
+          method: 'POST', url: '/api/settings', headers: { 'content-type': 'application/json' }, payload: { ...base, ...bad },
+        })
+        expect(res.statusCode).toBe(400)
+        expect(res.json().error).toMatch(/repairMark/)
+      }
+    })
+
     it('GET /api/settings returns new fields with defaults when nothing saved', async () => {
       const res = await app.inject({ method: 'GET', url: '/api/settings' })
       expect(res.statusCode).toBe(200)

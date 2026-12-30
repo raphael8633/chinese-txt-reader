@@ -36,6 +36,7 @@ const cases: Array<{ name: string, call: Call, url: string, method: string, fail
   { name: 'cancelWebSourcePrefetch', call: () => api.cancelWebSourcePrefetch('b1'), url: '/reader/api/web-sources/b1/prefetch', method: 'DELETE', failure: 'boom' },
   { name: 'renameBook', call: () => api.renameBook('b1', 't'), url: '/reader/api/books/b1', method: 'PATCH', failure: 'boom' },
   { name: 'deleteBook', call: () => api.deleteBook('b1'), url: '/reader/api/books/b1', method: 'DELETE', failure: 'boom' },
+  { name: 'setBookFinished', call: () => api.setBookFinished('b1', true), url: '/reader/api/books/b1/finished', method: 'PUT', failure: 'boom' },
   { name: 'getBookContent', call: () => api.getBookContent('b1'), url: '/reader/api/books/b1/content', method: 'GET', failure: 'boom' },
   { name: 'streamBookContent', call: () => drain(api.streamBookContent('b1'))(), url: '/reader/api/books/b1/content', method: 'GET', failure: '500: boom' },
   { name: 'getProgress', call: () => api.getProgress('b1'), url: '/reader/api/books/b1/progress', method: 'GET', failure: 'boom' },

@@ -1,6 +1,21 @@
 import { describe, expect, it, vi } from 'vitest'
 import { buildApp } from '../app.js'
+import { initDb } from '../db.js'
+import type { HostRateLimiter } from '../services/fetch/SafeFetchService.js'
 import { fakeWebSourceService } from './fakeWebSourceService.js'
+
+// buildApp builds its own rate limiter; record each one so a test can draw a 429 on it.
+const rateLimiters = vi.hoisted(() => [] as HostRateLimiter[])
+vi.mock('../services/fetch/SafeFetchService.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../services/fetch/SafeFetchService.js')>()
+  class RecordedHostRateLimiter extends actual.HostRateLimiter {
+    constructor(...args: ConstructorParameters<typeof actual.HostRateLimiter>) {
+      super(...args)
+      rateLimiters.push(this)
+    }
+  }
+  return { ...actual, HostRateLimiter: RecordedHostRateLimiter }
+})
 
 function captureLogs() {
   const lines: Record<string, unknown>[] = []
@@ -91,6 +106,37 @@ describe('web source route error logs', () => {
     }
   })
 
+  it('never writes the remote user into a route error log', async () => {
+    const failing = vi.fn().mockRejectedValue(new Error('upstream parser crashed'))
+    const routes = [
+      { url: '/api/web-sources/search', payload: { title: '藍白社' }, msg: 'Web source search failed' },
+      { url: '/api/web-sources/preview', payload: { url: 'https://www.example.com/dir' }, msg: 'Web source preview failed' },
+      { url: '/api/web-sources', payload: { url: 'https://www.example.com/dir' }, msg: 'Web source creation failed' },
+    ]
+    for (const route of routes) {
+      const logs = captureLogs()
+      const app = buildApp(undefined, undefined, {
+        webSourceService: fakeWebSourceService({
+          search: failing,
+          previewChapterListUrl: failing,
+          createFromChapterListUrl: failing,
+        }),
+        logStream: logs.stream,
+      })
+      const res = await app.inject({
+        method: 'POST',
+        url: route.url,
+        headers: { 'content-type': 'application/json', 'remote-user': 'reader-1' },
+        payload: route.payload,
+      })
+      await app.close()
+
+      expect(res.statusCode).toBe(500)
+      expect(logs.lines.find((line) => line.msg === route.msg)).toBeDefined()
+      expect(JSON.stringify(logs.lines)).not.toContain('reader-1')
+    }
+  })
+
   it('redacts the message Fastify logs for an unhandled 500', async () => {
     const logs = captureLogs()
     const app = buildApp(undefined, undefined, {
@@ -106,5 +152,24 @@ describe('web source route error logs', () => {
     expect(entry).toBeDefined()
     expect(JSON.stringify(entry)).not.toContain('/book/123')
     expect(entry!.msg).toBe('registry https://www.example.com/… broke')
+  })
+})
+
+describe('web source host rate limit log', () => {
+  it('writes a warn line naming the host when a source host draws a 429', async () => {
+    const logs = captureLogs()
+    rateLimiters.length = 0
+    const db = initDb(':memory:')
+    const app = buildApp(db, undefined, { logStream: logs.stream })
+    try {
+      expect(rateLimiters).toHaveLength(1)
+      rateLimiters[0].penalize('slow.example.test', 30_000)
+
+      const entry = logs.lines.find((line) => line.msg === 'Web source host rate limited')
+      expect(entry).toMatchObject({ level: 40, host: 'slow.example.test', cooldownMs: 30_000, retryAfterMs: 30_000 })
+    } finally {
+      await app.close()
+      db.close()
+    }
   })
 })

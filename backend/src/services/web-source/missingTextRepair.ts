@@ -8,9 +8,11 @@ import { Converter } from 'opencc-js'
  * sources often share one upstream, so a second source lacking the run is no evidence against it.
  *
  * Only pure insertions inside one line count: the run must sit between ANCHOR characters that
- * match exactly on both sides, with nothing of the primary's own text replaced. Comparison
- * ignores whitespace, punctuation and a few variant characters so quote styles and 麽/麼 do not
- * read as differences.
+ * match exactly on both sides, with nothing of the primary's own text replaced. The one
+ * replacement is a site's censor mask (*): a source with real text there fills it, also when the
+ * mask ends or opens a paragraph, as long as that text sits on the mask's side of the break. Comparison
+ * ignores whitespace, punctuation and character forms (範/范, 隻/只, 麽/麼) so quote styles and
+ * a source's conversion choices do not read as differences.
  */
 
 export interface MissingTextRepair {
@@ -18,6 +20,8 @@ export interface MissingTextRepair {
   at: number
   /** Donor text inserted. Where the primary already has punctuation here, the donor's own edge punctuation is dropped. */
   text: string
+  /** UTF-16 length of the primary's censor mask at `at` that `text` replaces; absent for a pure insertion. */
+  replace?: number
   /** Sources that have the run / that lack it (the primary included). */
   votes: { have: number; lack: number }
 }
@@ -31,9 +35,52 @@ const MIN_SIMILARITY = 0.9
 /** More candidate repairs than this in one chapter means the sources disagree too much to trust. */
 export const MAX_REPAIRS_PER_CHAPTER = 20
 
-const VARIANTS: Record<string, string> = {
-  麽: '麼', 着: '著', 裏: '裡', 爲: '為', 峯: '峰', 綫: '線', 衆: '眾', 啓: '啟', 敎: '教', 甦: '蘇',
+/** One form per character for comparison: sources differ in 範/范, 隻/只, 裡/里, 麽/麼. */
+const toSimplifiedChars = Converter({ from: 'tw', to: 'cn' })
+const toTraditionalText = Converter({ from: 'cn', to: 'tw' })
+const charForms = new Map<string, string>()
+function charForm(ch: string): string {
+  let form = charForms.get(ch)
+  if (form === undefined) {
+    // Converted to a fixed point: OpenCC maps 麼 to 么 but an already simplified 么 on to 幺.
+    form = ch.toLowerCase()
+    for (let step = 0; step < 3; step += 1) {
+      const next = toSimplifiedChars(form)
+      if (next === form) break
+      form = next
+    }
+    charForms.set(ch, form)
+  }
+  return form
 }
+
+const scriptMarks = new Map<string, -1 | 0 | 1>()
+/** 1 for a traditional-only character, -1 for a simplified-only one, 0 for one both scripts share. */
+function scriptMark(ch: string): -1 | 0 | 1 {
+  let mark = scriptMarks.get(ch)
+  if (mark === undefined) {
+    // Simplified first: tw→cn also moves a few simplified characters (么 → 幺).
+    mark = toTraditionalText(ch) !== ch ? -1 : toSimplifiedChars(ch) !== ch ? 1 : 0
+    scriptMarks.set(ch, mark)
+  }
+  return mark
+}
+
+function scriptOf(text: string): 'traditional' | 'simplified' | null {
+  let score = 0
+  for (const ch of text) score += scriptMark(ch)
+  return score > 0 ? 'traditional' : score < 0 ? 'simplified' : null
+}
+
+/** The donor in the primary's script, so text taken from it reads like the rest of the chapter. */
+function inPrimaryScript(primaryScript: ReturnType<typeof scriptOf>, donor: string): string {
+  const donorScript = scriptOf(donor)
+  if (!primaryScript || !donorScript || primaryScript === donorScript) return donor
+  return primaryScript === 'traditional' ? toTraditionalText(donor) : toSimplifiedChars(donor)
+}
+
+/** A site's censor mask: a run of asterisks standing for a word. */
+const MASK = /[*＊]+/
 
 /** Text that is boilerplate, not story: never inserted. */
 // Regional term swaps (福馬林/福爾馬林, 肯亞/肯尼亞) differ in characters but not in content.
@@ -59,7 +106,7 @@ function toComparable(text: string): Comparable {
   let index = 0
   for (const ch of text) {
     if (isComparable(ch)) {
-      chars.push(VARIANTS[ch] ?? ch.toLowerCase())
+      chars.push(charForm(ch))
       pos.push(index)
     }
     index += ch.length
@@ -142,7 +189,9 @@ export function findMissingTextCandidates(primary: string, donorTexts: string[])
   const p = toComparable(primary)
   if (p.chars.length < REPAIR_ANCHOR * 2) return []
   const donors: DonorView[] = []
-  for (const text of donorTexts) {
+  const primaryScript = scriptOf(primary)
+  for (const donorText of donorTexts) {
+    const text = inPrimaryScript(primaryScript, donorText)
     const cmp = toComparable(text)
     const match = matchPrimaryToDonor(p.chars, cmp.chars)
     if (match && similarity(match) >= MIN_SIMILARITY) donors.push({ text, cmp, match })
@@ -155,8 +204,18 @@ export function findMissingTextCandidates(primary: string, donorTexts: string[])
   for (let g = REPAIR_ANCHOR; g <= p.chars.length - REPAIR_ANCHOR; g += 1) {
     const at = charEnd(primary, p.pos[g - 1])
     const between = primary.slice(at, p.pos[g])
-    // A masked word (**) is the site's censoring, not a loss: filling around it would double it.
-    if (!ONLY_PUNCTUATION.test(between) || /\n|\*/.test(between)) continue
+    if (!ONLY_PUNCTUATION.test(between)) continue
+    // A masked word is replaced only by a source's real text, never filled around (that would double it).
+    const mask = MASK.exec(between)
+    if (mask && mask[0].length !== between.replace(/[^*＊]/g, '').length) continue
+    // Only a mask may sit at a paragraph break, and the donor's text must stay on the mask's side of it.
+    let side: 'before' | 'after' | null = null
+    if (between.includes('\n')) {
+      if (!mask) continue
+      if (mask.index + mask[0].length <= between.indexOf('\n')) side = 'before'
+      else if (mask.index > between.lastIndexOf('\n')) side = 'after'
+      else continue
+    }
     const groups = new Map<string, { text: string; have: number }>()
     let lack = 1
     for (const donor of donors) {
@@ -166,10 +225,19 @@ export function findMissingTextCandidates(primary: string, donorTexts: string[])
       if (right === left + 1) { lack += 1; continue }
       if (right - left - 1 > REPAIR_MAX_RUN) continue
       let text = donor.text.slice(charEnd(donor.text, donor.cmp.pos[left]), donor.cmp.pos[right])
-      if (/\n|\*/.test(text) || BOILERPLATE.test(text)) continue
+      if (side) {
+        const lines = text.split('\n')
+        if (lines.length < 2) continue
+        const kept = side === 'before' ? lines[0] : lines[lines.length - 1]
+        const rest = side === 'before' ? lines.slice(1) : lines.slice(0, -1)
+        if (!rest.every((line) => ONLY_PUNCTUATION.test(line))) continue
+        text = kept
+      }
+      if (/\n|[*＊]/.test(text) || BOILERPLATE.test(text) || BOILERPLATE.test(toTraditionalText(text))) continue
       // OpenCC turns 划着 into 劃著名; the extra 名 is a conversion artifact, not lost text.
-      if (text === '名' && donor.cmp.chars[left] === '著') continue
+      if (text === '名' && donor.cmp.chars[left] === charForm('著')) continue
       if (between) text = text.replace(EDGE_PUNCTUATION, '')
+      if (!text) continue
       // Same content once regional terms are unified: not a loss.
       const primaryWindow = primary.slice(p.pos[g - REPAIR_ANCHOR], charEnd(primary, p.pos[g + REPAIR_ANCHOR - 1]))
       const donorWindow = donor.text.slice(donor.cmp.pos[left - REPAIR_ANCHOR + 1], charEnd(donor.text, donor.cmp.pos[right + REPAIR_ANCHOR - 1]))
@@ -181,7 +249,9 @@ export function findMissingTextCandidates(primary: string, donorTexts: string[])
     }
     const best = [...groups.values()].sort((x, y) => y.have - x.have)[0]
     if (!best) continue
-    repairs.push({ at, text: best.text, votes: { have: best.have, lack } })
+    repairs.push(mask
+      ? { at: at + mask.index, text: best.text, replace: mask[0].length, votes: { have: best.have, lack } }
+      : { at, text: best.text, votes: { have: best.have, lack } })
   }
   return repairs
 }
@@ -189,7 +259,33 @@ export function findMissingTextCandidates(primary: string, donorTexts: string[])
 export function applyMissingTextRepairs(primary: string, repairs: MissingTextRepair[]): string {
   let result = primary
   for (const repair of [...repairs].sort((x, y) => y.at - x.at)) {
-    result = result.slice(0, repair.at) + repair.text + result.slice(repair.at)
+    result = result.slice(0, repair.at) + repair.text + result.slice(repair.at + (repair.replace ?? 0))
   }
   return result
+}
+
+/** Below this bigram overlap (Dice, over comparable chars) two copies of a chapter are different editions. */
+export const OTHER_EDITION_SIMILARITY = 0.9
+
+/**
+ * Whether a source's copy of the chapter is another edition (rewritten or a different
+ * chapter under the same name) rather than the same text with a few losses. Lost words,
+ * punctuation and character forms leave the bigram overlap near 1; a rewrite drops it.
+ */
+export function isOtherEdition(primary: string, donor: string): boolean {
+  const bigrams = (text: string) => {
+    const chars = toComparable(text).chars
+    const counts = new Map<string, number>()
+    for (let i = 0; i + 1 < chars.length; i += 1) {
+      const gram = chars[i] + chars[i + 1]
+      counts.set(gram, (counts.get(gram) ?? 0) + 1)
+    }
+    return { counts, total: Math.max(0, chars.length - 1) }
+  }
+  const a = bigrams(primary)
+  const b = bigrams(donor)
+  if (a.total + b.total === 0) return false
+  let shared = 0
+  for (const [gram, count] of a.counts) shared += Math.min(count, b.counts.get(gram) ?? 0)
+  return (2 * shared) / (a.total + b.total) < OTHER_EDITION_SIMILARITY
 }
